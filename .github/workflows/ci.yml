@@ -1,0 +1,45 @@
+name: Backend
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Configure disposable database
+        run: |
+          echo "POSTGRES_PASSWORD=$(openssl rand -hex 24)" >> "$GITHUB_ENV"
+          echo "POSTGRES_ADMIN_PASSWORD=$(openssl rand -hex 24)" >> "$GITHUB_ENV"
+      - name: Start services
+        run: |
+          docker compose --profile test --profile monitoring config --quiet
+          docker compose --profile test build checks api
+          docker compose up -d --build
+      - name: Check code and exercise PostGIS
+        run: |
+          docker compose run --rm --no-deps checks sh -ec '
+            ruff format --check .
+            ruff check .
+            mypy
+            python -m pytest -q
+          '
+      - name: Verify proxy and worker
+        run: |
+          curl -fsS --retry 5 --retry-connrefused http://127.0.0.1:8080/health/ready
+          curl -fsS http://127.0.0.1:8080/openapi.json > /dev/null
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8080/metrics)" = 404
+          docker compose exec -T worker python -m tomato.worker --check
+      - if: failure()
+        run: docker compose logs --tail 100
+      - if: always()
+        run: docker compose down -v
