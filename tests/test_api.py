@@ -1,0 +1,46 @@
+from pathlib import Path
+from unittest.mock import AsyncMock
+
+import pytest
+from httpx import AsyncClient
+from pydantic import ValidationError
+
+from tomato import api
+from tomato.config import Settings
+
+
+def test_missing_password(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("POSTGRES_PASSWORD", raising=False)
+    with pytest.raises(ValidationError, match="postgres_password"):
+        Settings()
+
+
+def test_password_is_escaped_and_redacted(monkeypatch: pytest.MonkeyPatch) -> None:
+    password = "dev/@#?+%"
+    monkeypatch.setenv("POSTGRES_PASSWORD", password)
+    settings = Settings()
+    assert settings.database_url.password == password
+    assert password not in repr(settings)
+    assert password not in str(settings.database_url)
+
+
+@pytest.mark.anyio
+async def test_live_when_database_is_down(
+    client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(api, "check_database", AsyncMock(side_effect=TimeoutError("private")))
+    assert (await client.get("/health/live")).json() == {"status": "ok"}
+    failure = await client.get("/health/ready")
+    assert failure.status_code == 503
+    assert "private" not in failure.text
+
+
+@pytest.mark.anyio
+async def test_docs_and_metrics(client: AsyncClient) -> None:
+    assert (await client.get("/docs")).status_code == 200
+    schema = (await client.get("/openapi.json")).json()
+    assert schema["info"]["title"] == "Tomato Live"
+    assert "/health/ready" in schema["paths"]
+    assert "/metrics" not in schema["paths"]
+    assert "python_info" in (await client.get("/metrics")).text
