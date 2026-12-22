@@ -15,6 +15,7 @@ from sqlalchemy.engine import Connection
 from tomato.auth import Actor, Database, Role, SigningKey, issue_token, unauthorized
 from tomato.config import Settings
 from tomato.errors import ErrorResponse
+from tomato.evaluation import Point
 
 router = APIRouter(tags=["Identity"])
 hasher = PasswordHasher(memory_cost=19456, time_cost=2, parallelism=1)
@@ -63,12 +64,20 @@ async def login(
     return AccessToken(access_token=issue_token(Actor(id=row.id, role=row.role), secret))
 
 
-def provision(conn: Connection, role: Role, credentials: Credentials, capacity: int = 1) -> Actor:
+def provision(
+    conn: Connection,
+    role: Role,
+    credentials: Credentials,
+    capacity: int = 1,
+    pickup: Point | None = None,
+) -> Actor:
     password = credentials.password.get_secret_value()
     if len(password) < 12:
         raise ValueError("Use at least 12 characters for a new password")
     if not 1 <= capacity <= 20:
         raise ValueError("Capacity must be between 1 and 20")
+    if pickup is not None and role != Role.RESTAURANT:
+        raise ValueError("Only restaurants have a pickup location")
     actor_id = conn.scalar(
         text("""
             INSERT INTO actors (role, username, password_hash, rider_capacity)
@@ -84,6 +93,14 @@ def provision(conn: Connection, role: Role, credentials: Credentials, capacity: 
     )
     if actor_id is None:
         raise ValueError("Username already exists")
+    if pickup is not None:
+        conn.execute(
+            text("""
+                UPDATE actors SET origin = ST_SetSRID(ST_MakePoint(:lng, :lat), 4326)::geography
+                WHERE id = :id
+            """),
+            {"id": actor_id, "lat": pickup.lat, "lng": pickup.lng},
+        )
     return Actor(id=actor_id, role=role)
 
 
@@ -92,12 +109,14 @@ def main() -> None:
     parser.add_argument("role", type=Role, choices=list(Role))
     parser.add_argument("username")
     parser.add_argument("--capacity", type=int, default=1, help="Rider capacity")
+    parser.add_argument("--pickup", nargs=2, type=float, metavar=("LAT", "LNG"))
     args = parser.parse_args()
     engine = create_engine(Settings().database_url, hide_parameters=True)
     try:
+        pickup = Point(lat=args.pickup[0], lng=args.pickup[1]) if args.pickup else None
         credentials = Credentials(username=args.username, password=SecretStr(getpass()))
         with engine.begin() as conn:
-            actor = provision(conn, args.role, credentials, args.capacity)
+            actor = provision(conn, args.role, credentials, args.capacity, pickup)
     except ValueError as exc:
         parser.error(str(exc))
     finally:
