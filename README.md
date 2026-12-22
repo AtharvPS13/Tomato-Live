@@ -74,8 +74,10 @@ Each group accepts 0 to 1,000 actors. All start at the supplied point. Each
 entry in `riders`, `restaurants` and `customers` has an `id` and a bearer `token`.
 Riders also have `capacity` (1 to 20). Admins are console-only.
 
-With `ENABLE_EVAL=false` (the default), the route returns 404, disappears from
-`/docs` and the API rejects evaluation tokens. Restart the API after changing the flag.
+To disable evaluation, set `ENABLE_EVAL=false` in `.env` and run
+`docker compose up -d api` again. A plain `docker compose restart` keeps the old
+environment. With evaluation off (the default), the route returns 404, disappears
+from `/docs` and the API rejects evaluation tokens.
 
 ## Development
 
