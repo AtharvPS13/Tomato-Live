@@ -5,8 +5,10 @@ from uuid import UUID, uuid4
 
 import pytest
 from httpx import AsyncClient
+from psycopg.errors import InsufficientPrivilege
 from pydantic import SecretStr
 from sqlalchemy import Connection, create_engine, text
+from sqlalchemy.exc import IntegrityError, ProgrammingError
 
 from tomato.accounts import Credentials, provision
 from tomato.auth import Actor, Role, issue_token
@@ -36,6 +38,46 @@ def database() -> Iterator[Connection]:
     with engine.connect() as conn:
         yield conn
     engine.dispose()
+
+
+def test_only_provisioning_can_write_slots(database: Connection) -> None:
+    password = SecretStr(secrets.token_urlsafe(24))
+    rider = provision(database, Role.RIDER, Credentials(username=uuid4().hex, password=password), 2)
+    customer = provision(
+        database, Role.CUSTOMER, Credentials(username=uuid4().hex, password=password)
+    )
+    slots = text("SELECT slot_no FROM rider_slots WHERE rider_id = :id ORDER BY slot_no")
+    assert list(database.scalars(slots, {"id": rider.id})) == [1, 2]
+    assert list(database.scalars(slots, {"id": customer.id})) == []
+
+    for sql, actor_id in [
+        ("INSERT INTO rider_slots (rider_id, slot_no) VALUES (:id, 1)", customer.id),
+        ("INSERT INTO rider_slots (rider_id, slot_no) VALUES (:id, 3)", rider.id),
+        ("UPDATE rider_slots SET slot_no = 3 WHERE rider_id = :id AND slot_no = 2", rider.id),
+        ("DELETE FROM rider_slots WHERE rider_id = :id", rider.id),
+        ("UPDATE actors SET rider_capacity = 3 WHERE id = :id", rider.id),
+    ]:
+        with pytest.raises(ProgrammingError) as error, database.begin_nested():
+            database.execute(text(sql), {"id": actor_id})
+        assert isinstance(error.value.orig, InsufficientPrivilege)
+
+    database.execute(text("DELETE FROM actors WHERE id = :id"), {"id": rider.id})
+    assert list(database.scalars(slots, {"id": rider.id})) == []
+
+
+@pytest.mark.parametrize(
+    ("role", "capacity"),
+    [("customer", 1), ("restaurant", 2), ("rider", None), ("rider", 0), ("rider", 21)],
+)
+def test_invalid_capacity_at_insert(database: Connection, role: str, capacity: int | None) -> None:
+    with pytest.raises(IntegrityError, match="valid_rider_capacity"):
+        database.execute(
+            text("""
+                INSERT INTO actors (role, rider_capacity, is_eval, origin)
+                VALUES (:role, :capacity, true, ST_SetSRID(ST_MakePoint(0, 0), 4326))
+            """),
+            {"role": role, "capacity": capacity},
+        )
 
 
 @pytest.mark.parametrize("client", [True], indirect=True)
