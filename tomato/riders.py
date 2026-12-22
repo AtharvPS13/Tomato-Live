@@ -109,27 +109,11 @@ async def nearest_rider(
     """Find a free slot on the closest eligible rider in one statement snapshot."""
     result = await conn.execute(
         text("""
-            SELECT a.id, slot.slot_no
-            FROM orders o
-            JOIN actors restaurant ON restaurant.id = o.restaurant_id
-            JOIN rider_locations loc ON ST_DWithin(loc.position, o.pickup, :radius, false)
-            JOIN actors a ON a.id = loc.rider_id AND a.is_eval = restaurant.is_eval
-            JOIN LATERAL (
-                SELECT s.slot_no FROM rider_slots s
-                WHERE s.rider_id = a.id AND NOT EXISTS (
-                    SELECT 1 FROM offers r
-                    WHERE r.rider_id = s.rider_id AND r.slot_no = s.slot_no
-                        AND r.state IN ('PENDING', 'ASSIGNED')
-                )
-                ORDER BY s.slot_no LIMIT 1
-            ) slot ON true
-            WHERE o.id = :order AND a.enabled AND a.role = 'rider'
-                AND loc.received_at > statement_timestamp() - interval '60 seconds'
-                AND a.id <> ALL(CAST(:excluded AS uuid[]))
-            ORDER BY loc.position <-> o.pickup, a.id
-            LIMIT 1
+            SELECT rider_id, slot_no FROM nearest_free_slot(
+                :order, :radius, CAST(:excluded AS uuid[]), false, clock_timestamp()
+            )
         """),
         {"order": order_id, "radius": PICKUP_RADIUS_M, "excluded": list(excluded)},
     )
     row = result.one_or_none()
-    return Candidate(row.id, row.slot_no) if row else None
+    return Candidate(row.rider_id, row.slot_no) if row else None
