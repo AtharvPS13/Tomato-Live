@@ -60,7 +60,9 @@ services:
 
   worker:
     <<: *runtime
-    environment: *db
+    environment:
+      <<: *db
+      ENABLE_EVAL: ${ENABLE_EVAL:-false}
     command: ["python", "-m", "tomato.worker"]
     healthcheck:
       test: ["CMD", "python", "-m", "tomato.worker", "--check"]

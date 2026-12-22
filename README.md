@@ -1,7 +1,7 @@
 # Tomato Live
 
-Food delivery dispatch and tracking backend. The API supports account login,
-role checks and evaluation actors. The queue worker handles health probes.
+Food delivery backend with authenticated orders, signed payment confirmations,
+rider locations and worker-driven dispatch.
 
 ## Run locally
 
@@ -63,7 +63,7 @@ returns 422.
 ## Evaluation actors
 
 Only enable this on an isolated test database. Set `ENABLE_EVAL=true` in
-`.env` and run `docker compose up -d api`. Anyone with access to the enabled
+`.env` and run `docker compose up -d api worker`. Anyone with access to the enabled
 endpoint can create test actors.
 
 ```bash
@@ -76,7 +76,7 @@ entry in `riders`, `restaurants` and `customers` has an `id` and a bearer `token
 Riders also have `capacity` (1 to 20). Admins are console-only.
 
 To disable evaluation, set `ENABLE_EVAL=false` in `.env` and run
-`docker compose up -d api` again. A plain `docker compose restart` keeps the old
+`docker compose up -d api worker` again. A plain `docker compose restart` keeps the old
 environment. With evaluation off (the default), the route returns 404, disappears
 from `/docs` and the API rejects evaluation tokens.
 
@@ -137,6 +137,36 @@ reused event ID or second confirmation for the same order returns 409.
 Success changes payment to `PAID`. The restaurant must still accept the order.
 A late payment on a cancelled order goes to reconciliation and leaves it cancelled.
 
+## Rider location
+
+Send `POST /api/riders/{id}/location` with the rider's bearer token and
+`{"lat":18.52,"lng":73.86,"sequence":42}` every five seconds. The server
+returns `received_at` and `revision` after commit. The optional sequence
+must increase. Older or repeated numbers return 409 without refreshing GPS.
+Without a sequence, the database uses receipt order.
+
+Evaluation riders start at `near`. A rider needs a ping less than 60 seconds
+old and a free slot. Dispatch ranks enabled riders within 3,000 metres of
+the pickup by spherical distance, breaking ties by rider ID.
+
+## Dispatch
+
+The worker reserves one slot for 30 seconds when it offers a paid, ready order.
+A rider with capacity two can hold two pending or assigned orders combined.
+Send these requests with the rider's own token.
+
+- `GET /api/riders/{id}/offers` returns
+  `{"offers":[{"offer_id":"…","order_id":"…"}]}` or `{"offers":[]}`.
+- `POST /api/riders/{id}/offers/{offer_id}/accept` takes no body.
+  It returns the offer and order IDs. Repeating a successful acceptance
+  while assigned returns the same IDs. Expired or revoked offers return 409.
+- Use the order status API for pickup and delivery. Delivery or cancellation
+  releases the slot. Loss of GPS after acceptance keeps the assignment.
+
+Expired or offline pending offers go back to matching. The worker tries other
+eligible riders before starting another round after a five-second cooldown.
+When all slots are busy, orders stay `READY` and retry with backoff.
+
 ## Development
 
 Use Python 3.12 and uv for local checks.
@@ -158,3 +188,31 @@ docker compose run --rm --no-deps checks
 
 Use `uv sync --locked --group load` to install Locust. No model key or
 payment credentials are needed for startup or tests.
+
+## Dispatch load test
+
+Use a fresh disposable Compose project with port 8080 free. The test simulates
+100 moving riders and schedules 300 orders over two minutes. New orders use
+a separate client from payment, preparation and delivery. The test records the
+actual creation span, time to drain and p95 time from READY to first offer.
+The paced run fails if that p95 reaches two seconds. The saturation run
+reports the same metric separately because it deliberately holds all slots.
+The simulator reads pending rider IDs to decide who polls. All offer data
+and state changes go through the HTTP API. It checks the full reservation
+history for overlaps, late accepts and unreleased slots. Start with an empty
+actor table. The test leaves its data for inspection.
+
+```bash
+export COMPOSE_PROJECT_NAME=tomato-load
+export ENABLE_EVAL=true WEBHOOK_SECRET=$(openssl rand -hex 32)
+docker compose up -d --build --wait
+docker compose build checks
+docker compose run --rm --no-deps -e ENABLE_EVAL -e WEBHOOK_SECRET checks \
+  python -m tests.dispatch_load --url http://proxy:8080
+```
+
+For the saturation test, use a second fresh project with the first stack
+stopped, then append `--burst` to the last command. It holds 200 assignments,
+checks that 100 orders are waiting, releases 20 slots and drains the queue.
+Use the default disabled evaluation mode for the regular test suite so the
+background worker leaves synthetic orders to the individual tests.
