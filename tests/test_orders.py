@@ -216,7 +216,7 @@ async def test_access_payment_and_transition_guards(shop: Shop) -> None:
     assert (await shop.move(order, "restaurant", "ACCEPTED")).status_code == 409
     shop.pay(order)
     assert (await shop.move(order, "restaurant", "READY")).status_code == 409
-    assert (await shop.move(order, "rider", "PICKED_UP")).status_code == 409
+    assert (await shop.move(order, "rider", "PICKED_UP")).status_code == 403
     assert shop.events(order) == ["PLACED"]
     assert (await shop.move(order, "restaurant", "ACCEPTED")).status_code == 200
     assert (
@@ -225,7 +225,7 @@ async def test_access_payment_and_transition_guards(shop: Shop) -> None:
     assert (await shop.move(order, "restaurant2", "READY")).status_code == 403
     pair = await asyncio.gather(*(shop.move(order, "restaurant", "READY") for _ in range(2)))
     assert sorted(r.status_code for r in pair) == [200, 409]
-    assert (await shop.move(order, "rider", "PICKED_UP")).status_code == 409
+    assert (await shop.move(order, "rider", "PICKED_UP")).status_code == 403
     assert (
         shop.db.scalar(
             text("SELECT count(*) FROM dispatch_jobs WHERE order_id=:id AND kind='match'"),
@@ -234,6 +234,30 @@ async def test_access_payment_and_transition_guards(shop: Shop) -> None:
         == 1
     )
     assert shop.events(order) == ["PLACED", "ACCEPTED", "READY"]
+
+
+async def test_unassigned_rider_cannot_infer_stage(shop: Shop) -> None:
+    async def denied(order: str) -> None:
+        assert (await shop.get(order, "rider2")).status_code == 403
+        for status in ("PICKED_UP", "DELIVERED"):
+            response = await shop.move(order, "rider2", status)
+            assert response.status_code == 403
+            error = response.json()["error"]
+            assert (error["code"], error["message"]) == ("FORBIDDEN", "Access denied")
+
+    await denied(str(uuid4()))
+    order = (await shop.create()).json()["id"]
+    await denied(order)
+    shop.pay(order)
+    for status in ("ACCEPTED", "READY"):
+        assert (await shop.move(order, "restaurant", status)).status_code == 200
+        await denied(order)
+    shop.offer(order)
+    await denied(order)
+    for status in ("PICKED_UP", "DELIVERED"):
+        assert (await shop.move(order, "rider", status)).status_code == 200
+        await denied(order)
+    assert shop.events(order) == ["PLACED", "ACCEPTED", "READY", "PICKED_UP", "DELIVERED"]
 
 
 async def test_failed_enqueue_rolls_back_ready(shop: Shop) -> None:
@@ -263,7 +287,7 @@ async def test_pickup_holds_the_slot_until_delivery(shop: Shop) -> None:
     shop.db.rollback()
     assert (await shop.move(order, "rider2", "DELIVERED")).status_code == 403
     assert (await shop.move(order, "rider", "DELIVERED")).status_code == 200
-    assert (await shop.move(order, "rider", "DELIVERED")).status_code == 409
+    assert (await shop.move(order, "rider", "DELIVERED")).status_code == 403
     shop.offer(second)
     assert shop.events(order) == ["PLACED", "ACCEPTED", "READY", "PICKED_UP", "DELIVERED"]
     assert shop.db.scalar(
@@ -278,6 +302,17 @@ async def test_pickup_holds_the_slot_until_delivery(shop: Shop) -> None:
         shop.db.scalar(text("SELECT state FROM offers WHERE order_id=:id"), {"id": order})
         == "COMPLETED"
     )
+
+
+async def test_null_in_reason_does_not_cancel_or_free_slot(shop: Shop) -> None:
+    order = await shop.ready()
+    shop.offer(order)
+    response = await shop.move(order, "restaurant", "CANCELLED", reason="Closing\x00early")
+    assert response.status_code == 422
+    assert response.json()["error"]["code"] == "INVALID_INPUT"
+    assert "Closing" not in response.text
+    assert shop.events(order) == ["PLACED", "ACCEPTED", "READY"]
+    assert (await shop.move(order, "rider", "PICKED_UP")).status_code == 200
 
 
 async def test_customer_cancellation(shop: Shop) -> None:
@@ -299,9 +334,10 @@ async def test_cancel_releases_reservation(shop: Shop, who: str, state: str) -> 
     shop.offer(order, state)
     if state == "PENDING":
         assert (await shop.get(order, "rider")).status_code == 403
-        assert (await shop.move(order, "rider", "PICKED_UP")).status_code == 409
+        assert (await shop.move(order, "rider", "PICKED_UP")).status_code == 403
     result = await shop.move(order, who, "CANCELLED", reason="Closed early")
     assert result.status_code == 200
+    assert (await shop.move(order, "rider", "PICKED_UP")).status_code == 403
     assert shop.db.scalar(
         text("""
         SELECT needs_reconciliation AND cancelled_at IS NOT NULL
@@ -321,7 +357,8 @@ async def test_cancellation_and_pickup_have_one_winner(shop: Shop) -> None:
         shop.move(order, "rider", "PICKED_UP"),
         shop.move(order, "restaurant", "CANCELLED", reason="Closed early"),
     )
-    assert sorted([pickup.status_code, cancel.status_code]) == [200, 409]
+    # An earlier cancellation revokes the rider's permission to pick up the order.
+    assert (pickup.status_code, cancel.status_code) in {(200, 409), (403, 200)}
     expected = "PICKED_UP" if pickup.status_code == 200 else "CANCELLED"
     assert (await shop.get(order)).json()["status"] == expected
     assert shop.events(order) == ["PLACED", "ACCEPTED", "READY", expected]

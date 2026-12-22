@@ -44,7 +44,7 @@ class Order(BaseModel):
 class StatusChange(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
     status: Stage
-    reason: str | None = Field(default=None, min_length=1, max_length=500)
+    reason: str | None = Field(default=None, min_length=1, max_length=500, pattern=r"^[^\x00]+$")
 
     @model_validator(mode="after")
     def check_reason(self) -> Self:
@@ -81,16 +81,26 @@ async def record_event(
     )
 
 
-async def lock_order(conn: AsyncConnection, order_id: UUID) -> RowMapping:
+async def lock_order(
+    conn: AsyncConnection, order_id: UUID, *, rider_id: UUID | None = None
+) -> RowMapping:
+    # A rider must have an active assignment even to lock this order.
     result = await conn.execute(
         text("""
             SELECT id, customer_id, restaurant_id, status, total, payment_status, version
-            FROM orders WHERE id = :id FOR UPDATE
+            FROM orders WHERE id = :id AND (
+                CAST(:rider AS uuid) IS NULL OR EXISTS (
+                    SELECT 1 FROM offers WHERE order_id = orders.id
+                        AND rider_id = :rider AND state = 'ASSIGNED'
+                )
+            ) FOR UPDATE
         """),
-        {"id": order_id},
+        {"id": order_id, "rider": rider_id},
     )
     row = result.mappings().one_or_none()
     if row is None:
+        if rider_id is not None:
+            raise HTTPException(403, "Access denied")
         raise HTTPException(404, "Order not found")
     return row
 
@@ -178,6 +188,8 @@ async def read_order(order_id: UUID, actor: CurrentActor, db: Database) -> Order
             {"id": order_id},
         )
         row = result.mappings().one_or_none()
+    if actor.role == Role.RIDER and (row is None or row["rider_id"] != actor.id):
+        raise HTTPException(403, "Access denied")
     if row is None:
         raise HTTPException(404, "Order not found")
     if actor.role != Role.ADMIN and actor.id not in (
@@ -192,7 +204,9 @@ async def read_order(order_id: UUID, actor: CurrentActor, db: Database) -> Order
 NEXT = {"PLACED": "ACCEPTED", "ACCEPTED": "READY", "READY": "PICKED_UP", "PICKED_UP": "DELIVERED"}
 
 
-def authorize_change(actor: Actor, row: RowMapping, target: Stage) -> None:
+def authorize_change(
+    actor: Actor, row: RowMapping, target: Stage, offer: RowMapping | None
+) -> None:
     status = row["status"]
     if target == "CANCELLED":
         if actor.role == Role.CUSTOMER and actor.id == row["customer_id"]:
@@ -213,33 +227,27 @@ def authorize_change(actor: Actor, row: RowMapping, target: Stage) -> None:
             raise HTTPException(403, "Access denied")
     else:
         actor.require_role(Role.RIDER)
+        if offer is None or offer["state"] != "ASSIGNED" or offer["rider_id"] != actor.id:
+            raise HTTPException(403, "Access denied")
     if NEXT.get(status) != target or row["payment_status"] != "PAID":
         raise HTTPException(409, "Invalid order transition or payment pending")
 
 
-async def handle_reservation(
-    conn: AsyncConnection, order_id: UUID, actor: Actor, target: Stage
-) -> None:
-    # The order lock serializes changes to its offers, including worker expiry.
-    offer = (
-        await conn.execute(
-            text("""
+async def live_offer(conn: AsyncConnection, order_id: UUID) -> RowMapping | None:
+    # A cancellation may have revoked the assignment while we waited for the order lock.
+    result = await conn.execute(
+        text("""
             SELECT id, rider_id, state FROM offers
             WHERE order_id = :id AND state IN ('PENDING', 'ASSIGNED')
         """),
-            {"id": order_id},
-        )
-    ).one_or_none()
-    if target != "CANCELLED":
-        if offer is None or offer.state != "ASSIGNED":
-            raise HTTPException(409, "Order has no assigned rider")
-        if offer.rider_id != actor.id:
-            raise HTTPException(403, "Access denied")
-    if offer is None or target == "PICKED_UP":
-        return
+        {"id": order_id},
+    )
+    return result.mappings().one_or_none()
 
+
+async def release_offer(conn: AsyncConnection, offer: RowMapping, target: Stage) -> None:
     await conn.execute(
-        text("SELECT id FROM actors WHERE id = :id FOR UPDATE"), {"id": offer.rider_id}
+        text("SELECT id FROM actors WHERE id = :id FOR UPDATE"), {"id": offer["rider_id"]}
     )
     released = await conn.scalar(
         text("""
@@ -247,8 +255,8 @@ async def handle_reservation(
             WHERE id = :id AND state = :expected RETURNING id
         """),
         {
-            "id": offer.id,
-            "expected": offer.state,
+            "id": offer["id"],
+            "expected": offer["state"],
             "target": "COMPLETED" if target == "DELIVERED" else "REVOKED",
         },
     )
@@ -264,10 +272,14 @@ async def change_status(
     target = data.status
 
     async def advance(conn: AsyncConnection) -> Order:
-        row = await lock_order(conn, order_id)
-        authorize_change(actor, row, target)
+        rider_id = actor.id if actor.role == Role.RIDER else None
+        row = await lock_order(conn, order_id, rider_id=rider_id)
+        offer = None
         if target in ("PICKED_UP", "DELIVERED", "CANCELLED"):
-            await handle_reservation(conn, order_id, actor, target)
+            offer = await live_offer(conn, order_id)
+        authorize_change(actor, row, target, offer)
+        if offer is not None and target in ("CANCELLED", "DELIVERED"):
+            await release_offer(conn, offer, target)
 
         # The column name comes from the closed Stage enum, never free text.
         stamp = target.lower() + "_at"
