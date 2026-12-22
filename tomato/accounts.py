@@ -71,26 +71,19 @@ def provision(conn: Connection, role: Role, credentials: Credentials, capacity: 
         raise ValueError("Capacity must be between 1 and 20")
     actor_id = conn.scalar(
         text("""
-            INSERT INTO actors (role, username, password_hash)
-            VALUES (:role, :username, :password_hash)
+            INSERT INTO actors (role, username, password_hash, rider_capacity)
+            VALUES (:role, :username, :password_hash, :capacity)
             ON CONFLICT (username) DO NOTHING RETURNING id
         """),
         {
             "role": role.value,
             "username": credentials.username,
             "password_hash": hasher.hash(password),
+            "capacity": capacity if role == Role.RIDER else None,
         },
     )
     if actor_id is None:
         raise ValueError("Username already exists")
-    if role == Role.RIDER:
-        conn.execute(
-            text("""
-                INSERT INTO rider_slots (rider_id, slot_no)
-                SELECT :id, generate_series(1, :capacity)
-            """),
-            {"id": actor_id, "capacity": capacity},
-        )
     return Actor(id=actor_id, role=role)
 
 
