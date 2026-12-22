@@ -39,6 +39,9 @@ jobs:
           curl -fsS --retry 5 --retry-connrefused http://127.0.0.1:8080/health/ready
           curl -fsS http://127.0.0.1:8080/openapi.json > /dev/null
           test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8080/metrics)" = 404
+          status=$(head -c 65537 /dev/zero | curl -sS -o /dev/null -w '%{http_code}' \
+            --data-binary @- http://127.0.0.1:8080/api/payments/webhook)
+          test "$status" = 413
           docker compose exec -T worker python -m tomato.worker --check
       - if: failure()
         run: docker compose logs --tail 100

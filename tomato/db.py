@@ -20,6 +20,7 @@ async def check_database(engine: AsyncEngine) -> None:
             text(
                 "SELECT postgis_version(), 'dispatch_jobs'::regclass, "
                 "'actors'::regclass, 'rider_slots'::regclass, 'orders'::regclass, "
-                "'order_requests'::regclass, 'order_events'::regclass, 'offers'::regclass"
+                "'order_requests'::regclass, 'order_events'::regclass, 'offers'::regclass, "
+                "'payment_events'::regclass"
             )
         )

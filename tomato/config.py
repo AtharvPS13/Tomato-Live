@@ -14,6 +14,7 @@ class Settings(BaseSettings):
     enable_eval: bool = False
     jwt_secret: SecretStr | None = None
     webhook_secret: SecretStr | None = None
+    webhook_tolerance_seconds: int = Field(default=300, ge=1, le=3600)
     gemini_api_key: SecretStr | None = None
     gemini_model: str = "gemini-3.1-flash-lite"
 
