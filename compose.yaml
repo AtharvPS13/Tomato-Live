@@ -47,7 +47,7 @@ services:
     environment:
       <<: *db
       ENABLE_EVAL: ${ENABLE_EVAL:-false}
-      JWT_SECRET: ${JWT_SECRET:-}
+      JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET in .env}
       WEBHOOK_SECRET: ${WEBHOOK_SECRET:-}
       GEMINI_API_KEY: ${GEMINI_API_KEY:-}
       GEMINI_MODEL: ${GEMINI_MODEL:-gemini-3.1-flash-lite}
