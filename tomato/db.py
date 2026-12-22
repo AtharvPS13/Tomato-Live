@@ -25,6 +25,7 @@ async def check_database(engine: AsyncEngine) -> None:
                 "'order_requests'::regclass, 'order_events'::regclass, 'offers'::regclass, "
                 "'payment_events'::regclass, 'rider_locations'::regclass, "
                 "'dispatch_wakeups'::regclass, "
-                "'reserve_dispatch(bigint,integer)'::regprocedure, 'order_tracking'::regclass"
+                "'reserve_dispatch(bigint,integer)'::regprocedure, 'order_tracking'::regclass, "
+                "'screen_rider_fix()'::regprocedure"
             )
         )

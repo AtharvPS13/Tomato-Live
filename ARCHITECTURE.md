@@ -42,10 +42,22 @@ The API registers a watcher before reading its first snapshot. It batches
 up to 100 reads per query and verifies the active customer and ownership
 on each read. Waiting streams hold no database connections.
 
-Each watcher has one wake flag. The worker handling the stream fetches the
+Snapshots and history reads have separate queues and database queries.
+Each queue holds at most 512 requests. A lock wait times out after 250 ms,
+a statement after one second and a batch after 1.5 seconds including pool
+checkout. Each caller has a two-second limit including queue time. Token
+expiry can end a stream sooner without cancelling another subscriber's read.
+
+Each watcher has one wake flag. The API handling the stream fetches the
 latest position and replays durable milestones from the order version.
 A three-second check catches missed notifications and stale locations.
 Slow writes time out after five seconds. Clients resume with Last-Event-ID.
+
+Under the rider location row lock, the database allows 100 metres of
+position error plus travel at 120 km/h since the last trusted fix.
+A larger jump needs a second reading 2 to 15 seconds later within the
+same distance allowance from that candidate. A held update consumes the
+sequence number without changing the published revision or waking streams.
 
 The order_tracking view exposes a fresh position only for assigned orders.
 The initial delivery target is saved at assignment. Estimates use spherical

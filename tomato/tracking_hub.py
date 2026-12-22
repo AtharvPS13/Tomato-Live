@@ -11,12 +11,25 @@ from uuid import UUID
 import psycopg
 from sqlalchemy import RowMapping, text
 from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import TimeoutError as DatabaseTimeout
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from tomato.config import Settings
 
 logger = logging.getLogger(__name__)
 MAX_REPLAY = 64
+READ_TIMEOUT = 2.0
+BATCH_TIMEOUT = 1.5
+REPLAY_EVENTS = """
+CASE WHEN v.version-q.since BETWEEN 1 AND :limit THEN (
+    SELECT jsonb_agg(jsonb_build_object(
+        'kind', e.kind, 'version', e.version,
+        'occurred_at', e.occurred_at
+    ) ORDER BY e.version)
+    FROM order_events e WHERE e.order_id=v.id
+        AND e.version>q.since AND e.version<=v.version
+) END
+"""
 
 
 class Read(NamedTuple):
@@ -31,18 +44,21 @@ class TrackingHub:
         self.db = db
         self.settings = settings
         self.watchers: dict[UUID, set[asyncio.Event]] = defaultdict(set)
-        self.pending: asyncio.Queue[Read] = asyncio.Queue(maxsize=1024)
+        self.snapshots: asyncio.Queue[Read] = asyncio.Queue(maxsize=512)
+        self.replays: asyncio.Queue[Read] = asyncio.Queue(maxsize=512)
 
     @asynccontextmanager
     async def running(self) -> AsyncIterator[None]:
         async with asyncio.TaskGroup() as tasks:
             listener = tasks.create_task(self._listen())
-            reader = tasks.create_task(self._read_batches())
+            snapshots = tasks.create_task(self._read_batches(self.snapshots))
+            replays = tasks.create_task(self._read_batches(self.replays))
             try:
                 yield
             finally:
                 listener.cancel()
-                reader.cancel()
+                snapshots.cancel()
+                replays.cancel()
 
     @asynccontextmanager
     async def subscribe(self, order: UUID) -> AsyncIterator[asyncio.Event]:
@@ -87,21 +103,31 @@ class TrackingHub:
 
     async def read(self, order: UUID, customer: UUID, cursor: int | None) -> RowMapping | None:
         future: asyncio.Future[RowMapping | None] = asyncio.get_running_loop().create_future()
-        await self.pending.put(Read(order, customer, cursor, future))
-        return await future
+        queue = self.snapshots if cursor is None or cursor < 0 else self.replays
+        try:
+            queue.put_nowait(Read(order, customer, cursor, future))
+            async with asyncio.timeout(READ_TIMEOUT):
+                return await future
+        except (asyncio.QueueFull, TimeoutError) as exc:
+            raise DatabaseTimeout("Tracking read unavailable") from exc
 
-    async def _read_batches(self) -> None:
+    async def _read_batches(self, queue: asyncio.Queue[Read]) -> None:
         while True:
-            batch = [await self.pending.get()]
+            batch = [await queue.get()]
             await asyncio.sleep(0.005)
-            while len(batch) < 100 and not self.pending.empty():
-                batch.append(self.pending.get_nowait())
+            while len(batch) < 100 and not queue.empty():
+                batch.append(queue.get_nowait())
+            batch = [item for item in batch if not item.result.cancelled()]
+            if not batch:
+                continue
             try:
-                results = await self._fetch(batch)
-            except SQLAlchemyError as exc:
+                # This also bounds pool checkout and connection setup.
+                async with asyncio.timeout(BATCH_TIMEOUT):
+                    results = await self._fetch(batch)
+            except (SQLAlchemyError, TimeoutError):
                 for item in batch:
                     if not item.result.done():
-                        item.result.set_exception(exc)
+                        item.result.set_exception(SQLAlchemyError("Tracking read failed"))
                 continue
             for i, item in enumerate(batch, start=1):
                 if not item.result.done():
@@ -109,20 +135,23 @@ class TrackingHub:
 
     async def _fetch(self, batch: list[Read]) -> dict[int, RowMapping]:
         # Join on both IDs on every read. A cursor, role or signal alone grants no access.
+        # Snapshot SQL must not reference order_events even in an unused CASE
+        # branch, since PostgreSQL takes locks on all referenced relations.
+        cursor = batch[0].cursor
+        events = REPLAY_EVENTS if cursor is not None and cursor >= 0 else "NULL::jsonb"
         async with self.db.connect() as conn:
-            result = await conn.execute(
+            await conn.execute(
                 text("""
+                    SELECT set_config('lock_timeout', '250ms', true),
+                           set_config('statement_timeout', '1s', true)
+                """)
+            )
+            result = await conn.execute(
+                text(f"""
                     SELECT q.idx, v.id, v.status, v.payment_status, v.version,
                            v.rider_id IS NOT NULL AS assigned, v.lat, v.lng,
                            v.revision, v.received_at, v.stale, v.eta_minutes,
-                           CASE WHEN v.version-q.since BETWEEN 1 AND :limit THEN (
-                               SELECT jsonb_agg(jsonb_build_object(
-                                   'kind', e.kind, 'version', e.version,
-                                   'occurred_at', e.occurred_at
-                               ) ORDER BY e.version)
-                               FROM order_events e WHERE e.order_id=v.id
-                                   AND e.version>q.since AND e.version<=v.version
-                           ) END AS events
+                           {events} AS events
                     FROM unnest(CAST(:orders AS uuid[]), CAST(:customers AS uuid[]),
                                 CAST(:versions AS bigint[]))
                         WITH ORDINALITY q(oid, customer, since, idx)

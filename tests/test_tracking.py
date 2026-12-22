@@ -7,12 +7,13 @@ from typing import Any
 from uuid import UUID, uuid4
 
 import pytest
-from sqlalchemy import text
+from sqlalchemy import RowMapping, text
+from sqlalchemy.exc import SQLAlchemyError
 
 from tests.fleet import Fleet
 from tomato import dispatch, tracking
 from tomato.config import Settings
-from tomato.tracking_hub import MAX_REPLAY, TrackingHub
+from tomato.tracking_hub import MAX_REPLAY, Read, TrackingHub
 
 pytestmark = [
     pytest.mark.anyio,
@@ -206,7 +207,110 @@ async def test_eta_formula_speed_samples_and_original_target(fleet: Fleet) -> No
     observed = await fleet.value(speed, id=rider)
     assert isinstance(observed, float) and 15 < observed < 20
     await fleet.execute(advance, id=rider)
-    assert (await fleet.ping(rider, lat=19)).status_code == 200
+    assert (await fleet.ping(rider, lat=19)).status_code == 202
     assert await fleet.value(speed, id=rider) == observed
     assert (await fleet.move(order, rider, "PICKED_UP")).status_code == 200
     assert await fleet.value(target, o=order) == first
+
+
+async def test_jump_preserves_location_eta_and_freshness_until_confirmed(
+    fleet: Fleet, hub: TrackingHub
+) -> None:
+    order = await fleet.ready()
+    await assign(fleet, order)
+    rider = fleet.riders[0]
+    await fleet.execute(
+        "UPDATE rider_locations SET received_at=now()-interval '5 seconds' WHERE rider_id=:r",
+        r=rider,
+    )
+    original = await hub.read(order, fleet.customer, None)
+    assert original is not None
+    suspect = await fleet.ping(rider, lat=19.0, sequence=1)
+    assert suspect.status_code == 202
+    assert suspect.json()["revision"] == original["revision"]
+    assert (await fleet.ping(rider, lat=19.0, sequence=1)).status_code == 409
+    assert await hub.read(order, fleet.customer, None) == original
+    # Move the test clock forward without sleeping. Only a later, nearby fix counts.
+    await fleet.execute(
+        "UPDATE rider_locations SET pending_at=now()-interval '4 seconds' WHERE rider_id=:r",
+        r=rider,
+    )
+    assert (await fleet.ping(rider, lat=19.0001, sequence=2)).status_code == 200
+    new = await hub.read(order, fleet.customer, None)
+    assert new and new["revision"] == original["revision"] + 1
+    assert new["lat"] == 19.0001 and new["eta_minutes"] > original["eta_minutes"]
+    assert new["received_at"] > original["received_at"]
+
+
+async def test_blocked_history_does_not_block_snapshot_or_poison_next_read(
+    fleet: Fleet, hub: TrackingHub
+) -> None:
+    order, other = await fleet.ready(), await fleet.create_order()
+    async with fleet.db.begin() as blocker:
+        await blocker.execute(text("LOCK TABLE order_events IN ACCESS EXCLUSIVE MODE"))
+        async with asyncio.timeout(4):
+            snapshot, replay = await asyncio.gather(
+                hub.read(other, fleet.customer, None),
+                hub.read(order, fleet.customer, 1),
+                return_exceptions=True,
+            )
+            assert isinstance(replay, SQLAlchemyError)
+            assert isinstance(snapshot, RowMapping) and snapshot["version"] == 1
+            response = await fleet.client.get(
+                f"/api/orders/{order}/track",
+                headers=fleet.auth(fleet.customer) | {"Last-Event-ID": "1"},
+            )
+            assert response.status_code == 503
+            assert response.json()["error"]["code"] == "SERVICE_UNAVAILABLE"
+    recovered = await hub.read(order, fleet.customer, 1)
+    assert recovered and len(recovered["events"]) == 3
+
+
+async def test_expiry_interrupts_stuck_refresh(
+    fleet: Fleet, hub: TrackingHub, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    order = await fleet.ready()
+    row = await hub.read(order, fleet.customer, None)
+    assert row is not None
+    started = asyncio.Event()
+    cancelled = asyncio.Event()
+
+    async def stalled(*args: object) -> None:
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cancelled.set()
+
+    monkeypatch.setattr(hub, "read", stalled)
+    async with hub.subscribe(order) as signal, asyncio.timeout(4):
+        stream = tracking.changes(hub, signal, fleet.customer, row, None, int(time.time()) + 2)
+        assert "snapshot" in await anext(stream)
+        signal.set()
+        assert await anext(stream, None) is None
+        assert started.is_set() and cancelled.is_set()
+
+
+async def test_stalled_batch_times_out_and_snapshot_reader_stays_live(
+    fleet: Fleet, hub: TrackingHub, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    order = await fleet.ready()
+    started = asyncio.Event()
+    original = hub._fetch
+
+    async def stuck_replay(batch: list[Read]) -> dict[int, RowMapping]:
+        if batch[0].cursor is not None:
+            started.set()
+            await asyncio.Event().wait()
+        return await original(batch)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(hub, "_fetch", stuck_replay)
+        async with asyncio.timeout(4):
+            blocked = asyncio.create_task(hub.read(order, fleet.customer, 1))
+            await started.wait()
+            snapshot = await hub.read(order, fleet.customer, None)
+            assert snapshot and not blocked.done()
+            with pytest.raises(SQLAlchemyError):
+                await blocked
+    assert await hub.read(order, fleet.customer, 1) is not None

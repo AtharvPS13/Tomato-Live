@@ -145,6 +145,13 @@ returns `received_at` and `revision` after commit. The optional sequence
 must increase. Older or repeated numbers return 409 without refreshing GPS.
 Without a sequence, the database uses receipt order.
 
+A normal update returns 200. A sudden jump returns 202 with the last trusted
+timestamp and revision. Send a fresh reading with the next sequence number
+at the usual cadence. A nearby sample 2 to 15 seconds later confirms the
+move. Until then, dispatch and tracking keep the previous position and its
+original freshness deadline. A normal reading near the previous position
+clears the pending jump.
+
 Evaluation riders start at `near`. A rider needs a ping less than 60 seconds
 old and a free slot. Dispatch ranks enabled riders within 3,000 metres of
 the pickup by spherical distance, breaking ties by rider ID.
@@ -197,7 +204,9 @@ An `update` has the same fields as a snapshot. A GPS change advances only
 `location_revision`. Pending riders stay private. After 60 seconds without
 a fix, `gps_stale` becomes true and the timestamp remains available, with
 null location and ETA. Delivery and cancellation clear tracking data and
-close the stream. Reconnect with a fresh token after expiry.
+close the stream. Reconnect with a fresh token after expiry. If a tracking
+read times out, the server returns 503 before streaming or ends an open
+stream. Retry with backoff and the last event ID.
 
 ETA starts at assignment and includes the approach, two minutes for handoff
 and travel to the delivery pin. After pickup only the last leg remains.

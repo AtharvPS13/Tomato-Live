@@ -127,7 +127,14 @@ async def simulate(fleet: Fleet, burst: bool) -> None:
                     for i, r in enumerate(fleet.riders)
                 )
             )
-            failed = [r.status_code for r in results if r.status_code != 200]
+            # All riders start at one pin. Their first move onto the simulated
+            # route may need a second sample before it becomes a trusted fix.
+            failed = [
+                r.status_code
+                for r in results
+                if r.status_code != 200
+                and not (sequence == 0 and r.status_code == 202 and r.json()["revision"] == 1)
+            ]
             assert not failed, f"GPS batch {sequence} failed with {failed}"
             sequence += 1
             try:

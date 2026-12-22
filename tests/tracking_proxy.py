@@ -76,13 +76,18 @@ async def exercise(team: Fleet, other: str) -> None:
         assert (await anext(stream)).data["kind"] == "ASSIGNED"
         assigned = await anext(stream)
         assert assigned.data["assigned"] and assigned.data["location"]
-        assert (await team.ping(rider, lat=18.58, lng=73.86)).status_code == 200
+        # The first 2 km jump must not reach the stream or consume a revision.
+        held = await team.ping(rider, lat=18.58, lng=73.86, sequence=1)
+        assert held.status_code == 202 and held.json()["revision"] == 1
+        await asyncio.sleep(2.1)
+        confirmed = await team.ping(rider, lat=18.5801, lng=73.86, sequence=2)
+        assert confirmed.status_code == 200
         start = monotonic()
         moved = await anext(stream)
         print(f"GPS acknowledgement to stream read {(monotonic() - start) * 1000:.1f} ms")
         assert moved.name == "update" and moved.version is None
         assert moved.data["location_revision"] == 2
-        assert moved.data["location"]["lat"] == 18.58
+        assert moved.data["location"]["lat"] == 18.5801
         assert moved.data["eta_minutes"] > assigned.data["eta_minutes"]
         for status in ("PICKED_UP", "DELIVERED"):
             assert (await team.move(order, rider, status)).status_code == 200

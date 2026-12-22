@@ -5,7 +5,7 @@ from datetime import datetime
 from typing import Annotated, NamedTuple
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, Field
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncConnection
@@ -51,11 +51,24 @@ async def limit_gps_writes(request: Request) -> AsyncIterator[None]:
         yield
 
 
-@router.post("/location", dependencies=[Depends(limit_gps_writes)])
+@router.post(
+    "/location",
+    dependencies=[Depends(limit_gps_writes)],
+    responses={202: {"model": Receipt, "description": "Waiting for a confirming GPS fix"}},
+)
 async def location(
-    rider_id: UUID, data: Ping, claims: TokenClaims, db: Database, request: Request
+    rider_id: UUID,
+    data: Ping,
+    claims: TokenClaims,
+    db: Database,
+    request: Request,
+    response: Response,
 ) -> Receipt:
-    """Send lat and lng every five seconds. An optional sequence must increase."""
+    """Send lat and lng every five seconds. An optional sequence must increase.
+
+    A 202 receipt refers to the previous reliable fix. Send a new sample at
+    the normal cadence to confirm the movement.
+    """
     check_rider(rider_id, claims)
     # Check the active account in the write itself. A burst of GPS updates
     # needs only one pool checkout per ping and cannot use a cached account.
@@ -75,12 +88,12 @@ async def location(
                         revision = cur.revision + 1,
                         device_sequence = coalesce(excluded.device_sequence, cur.device_sequence)
                     WHERE CASE WHEN excluded.device_sequence IS NULL
-                        THEN excluded.received_at >= cur.received_at
+                        THEN excluded.received_at >= greatest(cur.received_at, cur.pending_at)
                         ELSE cur.device_sequence IS NULL
                              OR excluded.device_sequence > cur.device_sequence END
-                    RETURNING received_at, revision
+                    RETURNING received_at, revision, pending_at
                 )
-                SELECT received_at, revision FROM rider LEFT JOIN stored ON true
+                SELECT received_at, revision, pending_at FROM rider LEFT JOIN stored ON true
             """),
             {
                 "id": rider_id,
@@ -95,6 +108,8 @@ async def location(
             raise unauthorized()
         if row["revision"] is None:
             raise HTTPException(409, "Stale rider location")
+        if row["pending_at"] is not None:
+            response.status_code = 202
         return Receipt.model_validate(row)
 
 

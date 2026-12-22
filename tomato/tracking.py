@@ -30,9 +30,21 @@ TERMINAL = {"DELIVERED", "CANCELLED"}
 class EventStream(StreamingResponse):
     media_type = "text/event-stream"
 
+    def __init__(self, content: AsyncIterator[str], expires: int) -> None:
+        super().__init__(
+            content,
+            headers={"Cache-Control": "private, no-store, no-transform", "X-Accel-Buffering": "no"},
+        )
+        self.expires = expires
+
     async def stream_response(self, send: Send) -> None:
         async def bounded_send(message: Message) -> None:
-            async with asyncio.timeout(5):
+            timeout = 5.0
+            if message.get("more_body"):
+                timeout = min(timeout, self.expires - time.time())
+                if timeout <= 0:
+                    raise TimeoutError
+            async with asyncio.timeout(timeout):
                 await send(message)
 
         try:
@@ -128,8 +140,10 @@ async def changes(
         # Clear before the query so a commit during the read wakes us again.
         signal.clear()
         try:
-            refreshed = await hub.read(row["id"], customer, cursor)
-        except SQLAlchemyError:
+            # A subscriber's deadline is independent of the shared batch.
+            async with asyncio.timeout(expires - time.time()):
+                refreshed = await hub.read(row["id"], customer, cursor)
+        except (TimeoutError, SQLAlchemyError):
             return
         if refreshed is None:
             return
@@ -147,6 +161,7 @@ async def watch(
 
 @router.get(
     "/{order_id}/track",
+    status_code=200,
     response_class=EventStream,
     responses={200: {"content": {"text/event-stream": {"schema": {"type": "string"}}}}},
 )
@@ -167,13 +182,14 @@ async def track(
     """
     hub: TrackingHub = request.app.state.tracking
     cursor = parse_cursor(last_event_id)
-    row = await hub.read(order_id, actor.id, cursor)
+    expires: int = request.state.token_expiry
+    try:
+        async with asyncio.timeout(expires - time.time()):
+            row = await hub.read(order_id, actor.id, cursor)
+    except TimeoutError as exc:
+        raise unauthorized() from exc
     if row is None:
         raise HTTPException(403, "Access denied")
-    expires: int = request.state.token_expiry
     if time.time() >= expires:
         raise unauthorized()
-    return EventStream(
-        changes(hub, signal, actor.id, row, cursor, expires),
-        headers={"Cache-Control": "private, no-store, no-transform", "X-Accel-Buffering": "no"},
-    )
+    return EventStream(changes(hub, signal, actor.id, row, cursor, expires), expires)
