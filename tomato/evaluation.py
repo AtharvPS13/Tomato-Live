@@ -42,15 +42,23 @@ class ActorBatch(BaseModel):
     customers: list[Fixture]
 
 
-async def insert_actors(conn: AsyncConnection, role: Role, count: int, near: Point) -> list[UUID]:
+async def insert_actors(
+    conn: AsyncConnection, role: Role, count: int, near: Point, capacity: int | None = None
+) -> list[UUID]:
     ids = await conn.scalars(
         text("""
-            INSERT INTO actors (role, is_eval, origin)
-            SELECT :role, true, ST_SetSRID(ST_MakePoint(:lng, :lat), 4326)::geography
+            INSERT INTO actors (role, is_eval, origin, rider_capacity)
+            SELECT :role, true, ST_SetSRID(ST_MakePoint(:lng, :lat), 4326)::geography, :capacity
             FROM generate_series(1, :count)
             RETURNING id
         """),
-        {"role": role.value, "lng": near.lng, "lat": near.lat, "count": count},
+        {
+            "role": role.value,
+            "lng": near.lng,
+            "lat": near.lat,
+            "count": count,
+            "capacity": capacity,
+        },
     )
     return list(ids)
 
@@ -62,18 +70,9 @@ async def create_actors(
     """Create synthetic actors at the supplied coordinates. Requires ENABLE_EVAL=true."""
     response.headers["Cache-Control"] = "no-store"
     async with db.begin() as conn:
-        riders = await insert_actors(conn, Role.RIDER, data.riders, data.near)
+        riders = await insert_actors(conn, Role.RIDER, data.riders, data.near, data.rider_capacity)
         restaurants = await insert_actors(conn, Role.RESTAURANT, data.restaurants, data.near)
         customers = await insert_actors(conn, Role.CUSTOMER, data.customers, data.near)
-        if riders:
-            await conn.execute(
-                text("""
-                    INSERT INTO rider_slots (rider_id, slot_no)
-                    SELECT rider_id, slot_no FROM unnest(CAST(:ids AS uuid[])) AS rider_id
-                    CROSS JOIN generate_series(1, :capacity) AS slot_no
-                """),
-                {"ids": riders, "capacity": data.rider_capacity},
-            )
 
         def fixture(actor_id: UUID, role: Role) -> Fixture:
             return Fixture(id=actor_id, token=issue_token(Actor(id=actor_id, role=role), secret))
