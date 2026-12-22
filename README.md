@@ -129,6 +129,7 @@ Use the order ID returned at checkout and the exact total in minor units.
 Sign the Unix timestamp in seconds, a dot and the original request bytes
 with HMAC-SHA256. Send `X-Signature: t=<timestamp>,v1=<hex digest>`. Sign
 and send the same bytes, including any spaces or trailing newline.
+The body limit is 64 KiB (65,536 bytes). Larger requests return 413.
 
 Invalid signatures and timestamps outside `WEBHOOK_TOLERANCE_SECONDS`
 (default 300 seconds in either direction) return 401. An amount mismatch,

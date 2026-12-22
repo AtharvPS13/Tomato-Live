@@ -1,5 +1,16 @@
 :8080 {
 	@internal path /metrics*
 	respond @internal 404
+
+	# Reject known oversized bodies before the proxy starts forwarding them.
+	@oversized {
+		path /api/payments/webhook
+		expression `{http.request.header.Content-Length} != "" && int({http.request.header.Content-Length}) > 65536`
+	}
+	respond @oversized 413
+	request_body /api/payments/webhook {
+		max_size 65536
+	}
+
 	reverse_proxy api:8000
 }

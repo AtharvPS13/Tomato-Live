@@ -18,8 +18,9 @@ from tomato.orders import Amount, Order, lock_order, record_event, transact
 
 router = APIRouter(
     tags=["Payments"],
-    responses={status: {"model": ErrorResponse} for status in (401, 404, 409, 503)},
+    responses={status: {"model": ErrorResponse} for status in (400, 401, 404, 409, 413, 503)},
 )
+MAX_WEBHOOK_BYTES = 64 * 1024
 SIGNATURE = re.compile(r"t=([0-9]{1,12}),[ \t]*v1=([a-fA-F0-9]{64})")
 
 
@@ -34,17 +35,41 @@ class PaymentEvent(BaseModel):
     data: PaymentData
 
 
-def verify_signature(raw: bytes, header: str, secret: SecretStr, tolerance: int) -> None:
+def check_timestamp(timestamp: str, tolerance: int) -> None:
+    if abs(int(time.time()) - int(timestamp)) > tolerance:
+        raise HTTPException(401, "Payment timestamp outside allowed window")
+
+
+async def read_verified_body(
+    request: Request, header: str, secret: SecretStr, tolerance: int
+) -> bytearray:
     match = SIGNATURE.fullmatch(header)
     if not match:
         raise HTTPException(401, "Invalid payment signature")
     timestamp, signature = match.groups()
-    if abs(int(time.time()) - int(timestamp)) > tolerance:
-        raise HTTPException(401, "Payment timestamp outside allowed window")
-    signed = timestamp.encode("ascii") + b"." + raw
-    expected = hmac.digest(secret.get_secret_value().encode(), signed, "sha256")
-    if not hmac.compare_digest(expected, bytes.fromhex(signature)):
+    check_timestamp(timestamp, tolerance)
+    try:
+        length = int(request.headers.get("content-length", "0"))
+    except ValueError:
+        raise HTTPException(400, "Invalid Content-Length") from None
+    if length < 0:
+        raise HTTPException(400, "Invalid Content-Length")
+    if length > MAX_WEBHOOK_BYTES:
+        raise HTTPException(413, "Payment payload too large")
+
+    mac = hmac.new(secret.get_secret_value().encode(), timestamp.encode("ascii") + b".", "sha256")
+    raw = bytearray()
+    async for chunk in request.stream():
+        if len(raw) + len(chunk) > MAX_WEBHOOK_BYTES:
+            raise HTTPException(413, "Payment payload too large")
+        raw.extend(chunk)
+        mac.update(chunk)
+
+    # A slow upload can outlive the timestamp window.
+    check_timestamp(timestamp, tolerance)
+    if not hmac.compare_digest(mac.digest(), bytes.fromhex(signature)):
         raise HTTPException(401, "Invalid payment signature")
+    return raw
 
 
 async def apply_payment(conn: AsyncConnection, event: PaymentEvent, digest: bytes) -> Order:
@@ -120,8 +145,9 @@ async def webhook(
         raise HTTPException(503, "Payment verification is not configured")
     if not x_signature or len(request.headers.getlist("x-signature")) != 1:
         raise HTTPException(401, "Supply one payment signature")
-    raw = await request.body()
-    verify_signature(raw, x_signature, secret, request.app.state.webhook_tolerance_seconds)
+    raw = await read_verified_body(
+        request, x_signature, secret, request.app.state.webhook_tolerance_seconds
+    )
     try:
         event = PaymentEvent.model_validate_json(raw)
     except ValidationError:

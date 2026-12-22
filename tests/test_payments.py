@@ -70,6 +70,53 @@ async def test_signature_required_before_parsing(client: AsyncClient, signing_se
     assert invalid.status_code == 422
 
 
+async def test_invalid_headers_rejected_before_reading_body(
+    client: AsyncClient, signing_secret: str
+) -> None:
+    async def body() -> AsyncIterator[bytes]:
+        pytest.fail("Rejected request body was read")
+        yield b""
+
+    for header in ("malformed", signature(b"", signing_secret, -320)):
+        response = await client.post(PATH, content=body(), headers={"X-Signature": header})
+        assert response.status_code == 401
+    for length, expected in (("invalid", 400), ("-1", 400), ("65537", 413)):
+        headers = {"X-Signature": signature(b"", signing_secret), "Content-Length": length}
+        response = await client.post(PATH, content=body(), headers=headers)
+        assert response.status_code == expected
+
+
+async def test_timestamp_expires_during_upload(
+    client: AsyncClient, signing_secret: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    raw = b"{}"
+    headers = {"X-Signature": signature(raw, signing_secret)}
+    expired = time.time() + 320
+
+    async def delayed_body() -> AsyncIterator[bytes]:
+        monkeypatch.setattr(time, "time", lambda: expired)
+        yield raw
+
+    response = await client.post(PATH, content=delayed_body(), headers=headers)
+    assert response.status_code == 401
+
+
+@pytest.mark.parametrize("declared", [None, "1"])
+async def test_stop_at_first_oversized_chunk(
+    client: AsyncClient, signing_secret: str, declared: str | None
+) -> None:
+    async def body() -> AsyncIterator[bytes]:
+        yield b"a" * 65536
+        yield b"b"
+        pytest.fail("Read past the size limit")
+
+    headers = {"X-Signature": signature(b"", signing_secret)}
+    if declared is not None:
+        headers["Content-Length"] = declared
+    response = await client.post(PATH, content=body(), headers=headers)
+    assert response.status_code == 413
+
+
 @pytest.mark.parametrize("amount", [True, 0, -1, 12900.0, "12900", 2**63])
 async def test_amount_must_be_integer_minor_units(
     client: AsyncClient, signing_secret: str, amount: object
@@ -168,6 +215,23 @@ async def checkout(client: AsyncClient, signing_secret: str) -> AsyncIterator[Ch
 @pytest.mark.skipif(os.environ.get("RUN_INTEGRATION") != "1", reason="requires PostGIS")
 @pytest.mark.parametrize("client", [True], indirect=True)
 class TestPaymentWebhook:
+    async def test_signed_body_size_limit(self, checkout: Checkout) -> None:
+        order = await checkout.order()
+        raw = message(order, uuid4().hex).ljust(65536, b" ")
+        assert (await checkout.send(raw + b" ")).status_code == 413
+        assert checkout.count(order) == 0
+        assert (await checkout.advance(order, "ACCEPTED")).status_code == 409
+
+        async def chunks() -> AsyncIterator[bytes]:
+            yield raw[:80]
+            yield raw[80:]
+
+        headers = {"X-Signature": signature(raw, checkout.secret)}
+        result = await checkout.http.post(PATH, content=chunks(), headers=headers)
+        assert result.status_code == 200
+        assert result.json()["payment_status"] == "PAID"
+        assert checkout.count(order) == 1
+
     async def test_exact_bytes_and_paid_order_to_ready(self, checkout: Checkout) -> None:
         order = await checkout.order()
         event = uuid4().hex
