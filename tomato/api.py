@@ -23,6 +23,10 @@ def create_app() -> FastAPI:
     if secret is None or len(secret.get_secret_value().strip().encode()) < 32:
         raise ValueError("Set JWT_SECRET to a random signing key of at least 32 bytes")
     engine = create_engine(settings)
+    # The two tracking readers must not queue behind order and GPS writes.
+    tracking_db = create_engine(settings, pool_size=2)
+    warmup = asyncio.Lock()
+    readers_ready = False
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
@@ -30,13 +34,13 @@ def create_app() -> FastAPI:
             async with app.state.tracking.running():
                 yield
         finally:
-            await engine.dispose()
+            await asyncio.gather(engine.dispose(), tracking_db.dispose())
 
     app = FastAPI(title="Tomato Live", version="0.1.0", lifespan=lifespan, redoc_url=None)
 
     app.state.gps_writes = asyncio.Semaphore(4)
     app.state.engine = engine
-    app.state.tracking = TrackingHub(engine, settings)
+    app.state.tracking = TrackingHub(tracking_db, settings)
     app.state.jwt_secret = secret
     app.state.enable_eval = settings.enable_eval
     app.state.webhook_secret = settings.webhook_secret
@@ -61,9 +65,15 @@ def create_app() -> FastAPI:
 
     @app.get("/health/ready", tags=["health"], responses={503: {"model": ErrorResponse}})
     async def ready() -> dict[str, str]:
+        nonlocal readers_ready
         try:
             async with asyncio.timeout(5):
                 await check_database(engine)
+                # Avoid charging a cold connection to the first tracking deadline.
+                async with warmup:
+                    if not readers_ready:
+                        async with tracking_db.connect(), tracking_db.connect():
+                            readers_ready = True
         except (SQLAlchemyError, OSError) as exc:
             logger.warning(json.dumps({"event": "db_unavailable", "error": type(exc).__name__}))
             raise HTTPException(503, "Database unavailable") from exc

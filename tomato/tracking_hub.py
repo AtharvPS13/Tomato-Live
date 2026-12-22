@@ -124,7 +124,8 @@ class TrackingHub:
                 # This also bounds pool checkout and connection setup.
                 async with asyncio.timeout(BATCH_TIMEOUT):
                     results = await self._fetch(batch)
-            except (SQLAlchemyError, TimeoutError):
+            except (SQLAlchemyError, TimeoutError) as exc:
+                logger.warning("Tracking batch of %d failed (%s)", len(batch), type(exc).__name__)
                 for item in batch:
                     if not item.result.done():
                         item.result.set_exception(SQLAlchemyError("Tracking read failed"))

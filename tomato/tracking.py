@@ -142,8 +142,19 @@ async def changes(
         try:
             # A subscriber's deadline is independent of the shared batch.
             async with asyncio.timeout(expires - time.time()):
-                refreshed = await hub.read(row["id"], customer, cursor)
-        except (TimeoutError, SQLAlchemyError):
+                # Keep the last delivered cursor across transient failures.
+                # A revoked account returns None and closes without any retry.
+                for delay in (0, 0.1, 0.25):
+                    if delay:
+                        await asyncio.sleep(delay)
+                    try:
+                        refreshed = await hub.read(row["id"], customer, cursor)
+                        break
+                    except SQLAlchemyError:
+                        continue
+                else:
+                    return
+        except TimeoutError:
             return
         if refreshed is None:
             return

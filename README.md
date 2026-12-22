@@ -204,9 +204,9 @@ An `update` has the same fields as a snapshot. A GPS change advances only
 `location_revision`. Pending riders stay private. After 60 seconds without
 a fix, `gps_stale` becomes true and the timestamp remains available, with
 null location and ETA. Delivery and cancellation clear tracking data and
-close the stream. Reconnect with a fresh token after expiry. If a tracking
-read times out, the server returns 503 before streaming or ends an open
-stream. Retry with backoff and the last event ID.
+close the stream. Reconnect with a fresh token after expiry. If the first
+read times out, the server returns 503. An open stream retries a failed
+read twice before closing. Reconnect with backoff and the last event ID.
 
 ETA starts at assignment and includes the approach, two minutes for handoff
 and travel to the delivery pin. After pickup only the last leg remains.

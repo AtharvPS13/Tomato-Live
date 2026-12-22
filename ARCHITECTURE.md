@@ -43,10 +43,13 @@ up to 100 reads per query and verifies the active customer and ownership
 on each read. Waiting streams hold no database connections.
 
 Snapshots and history reads have separate queues and database queries.
+A dedicated two-connection pool isolates both readers from API writes.
 Each queue holds at most 512 requests. A lock wait times out after 250 ms,
 a statement after one second and a batch after 1.5 seconds including pool
 checkout. Each caller has a two-second limit including queue time. Token
 expiry can end a stream sooner without cancelling another subscriber's read.
+An established stream retries a failed read after 100 ms and 250 ms, using
+the last delivered version. Each retry checks ownership again.
 
 Each watcher has one wake flag. The API handling the stream fetches the
 latest position and replays durable milestones from the order version.

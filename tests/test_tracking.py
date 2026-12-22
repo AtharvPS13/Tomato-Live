@@ -314,3 +314,57 @@ async def test_stalled_batch_times_out_and_snapshot_reader_stays_live(
             with pytest.raises(SQLAlchemyError):
                 await blocked
     assert await hub.read(order, fleet.customer, 1) is not None
+
+
+async def test_open_stream_retries_without_skipping_or_duplicating_milestones(
+    fleet: Fleet, hub: TrackingHub, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    order = await fleet.create_order()
+    row = await hub.read(order, fleet.customer, None)
+    assert row is not None
+    fetch = hub.read
+    attempts: list[int | None] = []
+
+    async def intermittent(oid: UUID, customer: UUID, cursor: int | None) -> RowMapping | None:
+        attempts.append(cursor)
+        if len(attempts) < 3:
+            raise SQLAlchemyError("temporary timeout")
+        return await fetch(oid, customer, cursor)
+
+    monkeypatch.setattr(hub, "read", intermittent)
+    async with hub.subscribe(order) as signal, asyncio.timeout(10):
+        stream = tracking.changes(hub, signal, fleet.customer, row, None, int(time.time()) + 30)
+        assert latest(await anext(stream))["version"] == 1
+        await fleet.pay_and_prepare(order)
+        signal.set()
+        update = await anext(stream)
+        assert attempts == [1, 1, 1]
+        assert [line for line in update.splitlines() if line.startswith("id:")] == [
+            "id: 2",
+            "id: 3",
+            "id: 4",
+        ]
+        assert latest(update)["status"] == "READY"
+        await stream.aclose()
+
+
+async def test_persistent_database_failure_closes_stream_after_bounded_retries(
+    fleet: Fleet, hub: TrackingHub, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    order = await fleet.create_order()
+    row = await hub.read(order, fleet.customer, None)
+    assert row is not None
+    failures = 0
+
+    async def unavailable(*args: object) -> None:
+        nonlocal failures
+        failures += 1
+        raise SQLAlchemyError("read unavailable")
+
+    monkeypatch.setattr(hub, "read", unavailable)
+    async with hub.subscribe(order) as signal, asyncio.timeout(4):
+        stream = tracking.changes(hub, signal, fleet.customer, row, None, int(time.time()) + 30)
+        assert "snapshot" in await anext(stream)
+        signal.set()
+        assert await anext(stream, None) is None
+        assert failures == 3
