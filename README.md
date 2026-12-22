@@ -46,6 +46,7 @@ of at least 12 characters. Roles are `customer`, `restaurant`, `rider` and `admi
 ```bash
 docker compose exec api python -m tomato.accounts admin local-admin
 docker compose exec api python -m tomato.accounts rider local-rider --capacity 2
+docker compose exec api python -m tomato.accounts restaurant local-cafe --pickup 18.52 73.86
 ```
 
 In [/docs](http://localhost:8080/docs), call `POST /api/auth/login` with your
@@ -78,6 +79,35 @@ To disable evaluation, set `ENABLE_EVAL=false` in `.env` and run
 `docker compose up -d api` again. A plain `docker compose restart` keeps the old
 environment. With evaluation off (the default), the route returns 404, disappears
 from `/docs` and the API rejects evaluation tokens.
+
+## Orders
+
+Use a customer token and the ID of a restaurant with a pickup location.
+The mock checkout accepts a positive integer total in minor units. The API
+captures the restaurant pickup and the delivery pin when the order is placed.
+
+```bash
+curl http://localhost:8080/api/orders \
+  -H "Authorization: Bearer $CUSTOMER_TOKEN" \
+  -H "Idempotency-Key: basket-123" -H "Content-Type: application/json" \
+  -d "{\"restaurant_id\":\"$RESTAURANT_ID\",\"delivery\":{\"lat\":18.51,\"lng\":73.87},\"total\":12900}"
+```
+
+Retrying with the same customer, key and input returns the original 201
+response, even after a status change. Changing the input returns 409. Use
+`GET /api/orders/{id}` for the current state. The customer, restaurant,
+assigned rider and admins can read it.
+
+Send `{"status":"READY"}` or another target to `POST /api/orders/{id}/status`.
+The restaurant can move a paid order from `PLACED` to `ACCEPTED`, then to
+`READY`. The same transaction queues dispatch. Only the assigned rider can
+mark `PICKED_UP`, then `DELIVERED`. A slot stays occupied until delivery.
+
+To cancel, send `{"status":"CANCELLED","reason":"Restaurant closed"}`.
+The customer can cancel while `PLACED`. The restaurant or an admin can
+cancel until pickup. Cancellation releases any live offer and flags paid
+orders for reconciliation. Payment verification and matching are separate
+from the status API.
 
 ## Development
 
