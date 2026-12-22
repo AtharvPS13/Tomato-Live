@@ -8,14 +8,20 @@ from fastapi import FastAPI, HTTPException, Response
 from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 from sqlalchemy.exc import SQLAlchemyError
 
+from tomato import accounts, auth, evaluation
 from tomato.config import Settings
 from tomato.db import check_database, create_engine
+from tomato.errors import ErrorResponse, install_handlers
 
 logger = logging.getLogger("uvicorn.error")
 
 
 def create_app() -> FastAPI:
-    engine = create_engine(Settings())
+    settings = Settings()
+    secret = settings.jwt_secret
+    if secret is None or len(secret.get_secret_value().strip().encode()) < 32:
+        raise ValueError("Set JWT_SECRET to a random signing key of at least 32 bytes")
+    engine = create_engine(settings)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
@@ -26,11 +32,20 @@ def create_app() -> FastAPI:
 
     app = FastAPI(title="Tomato Live", version="0.1.0", lifespan=lifespan, redoc_url=None)
 
+    app.state.engine = engine
+    app.state.jwt_secret = secret
+    app.state.enable_eval = settings.enable_eval
+    install_handlers(app)
+    for router in (accounts.router, auth.router):
+        app.include_router(router, responses={422: {"model": ErrorResponse}})
+    if settings.enable_eval:
+        app.include_router(evaluation.router, responses={422: {"model": ErrorResponse}})
+
     @app.get("/health/live", tags=["health"])
     async def live() -> dict[str, str]:
         return {"status": "ok"}
 
-    @app.get("/health/ready", tags=["health"], responses={503: {"description": "Unavailable"}})
+    @app.get("/health/ready", tags=["health"], responses={503: {"model": ErrorResponse}})
     async def ready() -> dict[str, str]:
         try:
             async with asyncio.timeout(5):

@@ -16,4 +16,9 @@ def create_engine(settings: Settings) -> AsyncEngine:
 
 async def check_database(engine: AsyncEngine) -> None:
     async with engine.connect() as conn:
-        await conn.execute(text("SELECT postgis_version(), 'dispatch_jobs'::regclass"))
+        await conn.execute(
+            text(
+                "SELECT postgis_version(), 'dispatch_jobs'::regclass, "
+                "'actors'::regclass, 'rider_slots'::regclass"
+            )
+        )
