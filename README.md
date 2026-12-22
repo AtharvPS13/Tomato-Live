@@ -109,6 +109,33 @@ cancel until pickup. Cancellation releases any live offer and flags paid
 orders for reconciliation. Payment verification and matching are separate
 from the status API.
 
+## Payment webhook
+
+Set `WEBHOOK_SECRET` in `.env` to a separate secret shared with the sender.
+Apply it with `docker compose up -d api`. Without that secret the endpoint
+returns 503. Keep any evaluator signing value on the isolated test deployment.
+
+Send `POST /api/payments/webhook` with a JSON body like this one.
+
+```json
+{
+  "id": "evt_123",
+  "type": "payment.succeeded",
+  "data": {"order_id": "9b068e53-3a38-4898-a796-11ef6dbfedc6", "amount": 12900}
+}
+```
+
+Use the order ID returned at checkout and the exact total in minor units.
+Sign the Unix timestamp in seconds, a dot and the original request bytes
+with HMAC-SHA256. Send `X-Signature: t=<timestamp>,v1=<hex digest>`. Sign
+and send the same bytes, including any spaces or trailing newline.
+
+Invalid signatures and timestamps outside `WEBHOOK_TOLERANCE_SECONDS`
+(default 300 seconds in either direction) return 401. An amount mismatch,
+reused event ID or second confirmation for the same order returns 409.
+Success changes payment to `PAID`. The restaurant must still accept the order.
+A late payment on a cancelled order goes to reconciliation and leaves it cancelled.
+
 ## Development
 
 Use Python 3.12 and uv for local checks.
