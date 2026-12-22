@@ -195,6 +195,8 @@ Use a fresh disposable Compose project with port 8080 free. The test simulates
 100 moving riders and schedules 300 orders over two minutes. New orders use
 a separate client from payment, preparation and delivery. The test records the
 actual creation span, time to drain and p95 time from READY to first offer.
+The paced run fails if that p95 reaches two seconds. The saturation run
+reports the same metric separately because it deliberately holds all slots.
 The simulator reads pending rider IDs to decide who polls. All offer data
 and state changes go through the HTTP API. It checks the full reservation
 history for overlaps, late accepts and unreleased slots. Start with an empty

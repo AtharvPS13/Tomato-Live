@@ -245,7 +245,7 @@ async def live_offer(conn: AsyncConnection, order_id: UUID) -> RowMapping | None
 
 async def release_offer(conn: AsyncConnection, offer: RowMapping, target: Stage) -> None:
     await conn.execute(
-        text("SELECT id FROM actors WHERE id = :id FOR UPDATE"), {"id": offer["rider_id"]}
+        text("SELECT id FROM actors WHERE id = :id FOR NO KEY UPDATE"), {"id": offer["rider_id"]}
     )
     released = await conn.scalar(
         text("""
@@ -283,20 +283,22 @@ async def change_status(
         stamp = target.lower() + "_at"
         result = await conn.execute(
             text(f"""
-                UPDATE orders SET status = :status, {stamp} = clock_timestamp(),
-                    version = version + 1, cancellation_reason = :reason,
-                    needs_reconciliation = (:status = 'CANCELLED' AND payment_status = 'PAID')
-                WHERE id = :id RETURNING id, status, total, payment_status, version
+                WITH changed AS (
+                    UPDATE orders SET status = :status, {stamp} = clock_timestamp(),
+                        version = version + 1, cancellation_reason = :reason,
+                        needs_reconciliation = (:status = 'CANCELLED' AND payment_status = 'PAID')
+                    WHERE id = :id RETURNING id, status, total, payment_status, version
+                ), logged AS (
+                    INSERT INTO order_events (order_id, version, kind, actor_id)
+                    SELECT id, version, status, :actor FROM changed
+                ), queued AS (
+                    INSERT INTO dispatch_jobs (kind, order_id)
+                    SELECT 'match', id FROM changed WHERE status='READY'
+                )
+                SELECT * FROM changed
             """),
-            {"id": order_id, "status": target, "reason": data.reason},
+            {"id": order_id, "status": target, "reason": data.reason, "actor": actor.id},
         )
-        order = Order.model_validate(result.mappings().one())
-        await record_event(conn, order, target, actor.id)
-        if target == "READY":
-            await conn.execute(
-                text("INSERT INTO dispatch_jobs (kind, order_id) VALUES ('match', :id)"),
-                {"id": order.id},
-            )
-        return order
+        return Order.model_validate(result.mappings().one())
 
     return await transact(db, advance)

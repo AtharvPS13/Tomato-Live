@@ -8,16 +8,19 @@ from sqlalchemy import RowMapping, text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
-from tomato.offers import milestone, resolve
-from tomato.orders import live_offer, lock_order
-from tomato.riders import PICKUP_RADIUS_M, nearest_rider
+from tomato.offers import resolve
+from tomato.riders import PICKUP_RADIUS_M
 
 logger = logging.getLogger(__name__)
 
 
 async def limits(conn: AsyncConnection) -> None:
-    await conn.execute(text("SET LOCAL lock_timeout = '250ms'"))
-    await conn.execute(text("SET LOCAL statement_timeout = '2s'"))
+    await conn.execute(
+        text("""
+        SELECT set_config('lock_timeout','250ms',true),
+               set_config('statement_timeout','2s',true)
+    """)
+    )
 
 
 async def defer(conn: AsyncConnection, job: RowMapping, reason: str, delay: float) -> None:
@@ -31,72 +34,17 @@ async def defer(conn: AsyncConnection, job: RowMapping, reason: str, delay: floa
     )
 
 
-class Rerank(Exception):
-    """Rollback this candidate's savepoint to release its profile lock."""
-
-
 async def reserve(conn: AsyncConnection, job: RowMapping) -> None:
-    order_id = job["order_id"]
-    order = await lock_order(conn, order_id)
-    if order["status"] != "READY" or await live_offer(conn, order_id) is not None:
-        await conn.execute(text("DELETE FROM dispatch_jobs WHERE id=:id"), {"id": job["id"]})
-        return
-
-    history = (
-        await conn.execute(
-            text("""
-            SELECT attempt_round, array_agg(rider_id) AS skipped,
-                max(released_at) + interval '5 seconds' <= clock_timestamp() AS cooled
-            FROM offers WHERE order_id=:id AND state IN ('EXPIRED','REVOKED')
-            GROUP BY attempt_round ORDER BY attempt_round DESC LIMIT 1
-        """),
-            {"id": order_id},
-        )
-    ).one_or_none()
-    skipped = history.skipped if history else []
-    for _ in range(3):
-        attempt = history.attempt_round if history else 1
-        candidate = await nearest_rider(conn, order_id, skipped)
-        if candidate is None and history and history.cooled:
-            candidate = await nearest_rider(conn, order_id)
-            if candidate is not None:
-                attempt = history.attempt_round + 1
-        if candidate is None:
-            low, high = [(0.5, 1.5), (1, 3), (3, 5)][min(job["supply_waits"], 2)]
-            await defer(conn, job, "NO_SUPPLY", random.uniform(low, high))
-            return
-        try:
-            async with conn.begin_nested():
-                await conn.execute(
-                    text("SELECT id FROM actors WHERE id=:rider FOR UPDATE"),
-                    {"rider": candidate.rider_id},
-                )
-                # Never skip a closer, briefly locked rider. Reread after acquiring the lock.
-                current = await nearest_rider(conn, order_id, skipped)
-                if current is None and history and history.cooled:
-                    current = await nearest_rider(conn, order_id)
-                if current != candidate:
-                    raise Rerank
-                await conn.execute(
-                    text("""
-                        INSERT INTO offers (order_id,rider_id,slot_no,attempt_round)
-                        VALUES (:order,:rider,:slot,:attempt)
-                    """),
-                    {
-                        "order": order_id,
-                        "rider": candidate.rider_id,
-                        "slot": candidate.slot_no,
-                        "attempt": attempt,
-                    },
-                )
-                await milestone(conn, order_id, candidate.rider_id, "OFFERED")
-                await conn.execute(
-                    text("DELETE FROM dispatch_jobs WHERE id=:id"), {"id": job["id"]}
-                )
-            return
-        except Rerank:
-            continue
-    await defer(conn, job, "CONTENTION", random.uniform(0.05, 0.2))
+    # Keep the job lock outside the handler savepoint so a fault can persist backoff.
+    outcome = await conn.scalar(
+        text("SELECT reserve_dispatch(:id, :radius)"),
+        {"id": job["id"], "radius": PICKUP_RADIUS_M},
+    )
+    if outcome == "NO_SUPPLY":
+        low, high = [(0.5, 1.5), (1, 3), (3, 5)][min(job["supply_waits"], 2)]
+        await defer(conn, job, outcome, random.uniform(low, high))
+    elif outcome == "CONTENTION":
+        await defer(conn, job, outcome, random.uniform(0.05, 0.2))
 
 
 async def match_once(engine: AsyncEngine, *, enable_eval: bool) -> bool:
@@ -104,7 +52,7 @@ async def match_once(engine: AsyncEngine, *, enable_eval: bool) -> bool:
         await limits(conn)
         result = await conn.execute(
             text("""
-                SELECT j.id, j.order_id, j.attempts, j.supply_waits
+                SELECT j.id, j.attempts, j.supply_waits
                 FROM dispatch_jobs j JOIN orders o ON o.id=j.order_id
                 JOIN actors a ON a.id=o.restaurant_id
                 WHERE j.kind='match' AND j.failed_at IS NULL AND j.run_at<=statement_timestamp()
@@ -194,22 +142,23 @@ async def wake_waiters(conn: AsyncConnection, *, enable_eval: bool) -> None:
                     SELECT 1 FROM offers f WHERE f.rider_id=w.rider_id AND f.slot_no=s.slot_no
                         AND f.state IN ('PENDING','ASSIGNED')
                 ) GROUP BY w.rider_id,a.is_eval
-            ), nearby AS (
-                SELECT DISTINCT jobs.id FROM available r JOIN rider_locations l USING (rider_id)
-                CROSS JOIN LATERAL (
-                    SELECT j.id FROM dispatch_jobs j JOIN orders o ON o.id=j.order_id
-                    JOIN actors a ON a.id=o.restaurant_id
-                    WHERE j.kind='match' AND j.wait_reason='NO_SUPPLY' AND j.failed_at IS NULL
-                        AND j.run_at>statement_timestamp() AND o.status='READY'
-                        AND a.is_eval=r.is_eval AND ST_DWithin(o.pickup,l.position,:radius,false)
-                    ORDER BY o.ready_at,j.id LIMIT r.free
-                ) jobs
+            ), supply AS (
+                SELECT r.is_eval,l.position,r.free
+                FROM available r JOIN rider_locations l USING (rider_id)
                 WHERE l.received_at>statement_timestamp()-interval '60 seconds'
             )
             UPDATE dispatch_jobs SET run_at=statement_timestamp() WHERE id IN (
-                SELECT j.id FROM dispatch_jobs j JOIN nearby USING(id)
-                WHERE j.wait_reason='NO_SUPPLY' AND j.failed_at IS NULL
-                LIMIT 20 FOR UPDATE OF j SKIP LOCKED
+                SELECT j.id FROM dispatch_jobs j JOIN orders o ON o.id=j.order_id
+                JOIN actors a ON a.id=o.restaurant_id
+                WHERE j.kind='match' AND j.wait_reason='NO_SUPPLY' AND j.failed_at IS NULL
+                    AND j.run_at>statement_timestamp() AND o.status='READY'
+                    AND EXISTS (
+                        SELECT 1 FROM supply s WHERE s.is_eval=a.is_eval
+                            AND ST_DWithin(o.pickup,s.position,:radius,false)
+                    )
+                ORDER BY o.ready_at,j.id
+                LIMIT (SELECT least(20,coalesce(sum(free),0)) FROM supply)
+                FOR UPDATE OF j SKIP LOCKED
             )
         """),
         {"radius": PICKUP_RADIUS_M, "enable_eval": enable_eval},

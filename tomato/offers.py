@@ -9,7 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncConnection
 
 from tomato.auth import Database
 from tomato.errors import ErrorResponse
-from tomato.orders import Order, lock_order, record_event, transact
+from tomato.orders import transact
 from tomato.riders import OwnRider
 
 router = APIRouter(
@@ -47,45 +47,42 @@ async def pending(rider: OwnRider, db: Database, response: Response) -> Pending:
     return Pending(offers=[Offer.model_validate(row) for row in rows.mappings()])
 
 
-async def milestone(conn: AsyncConnection, order_id: UUID, rider: UUID, kind: str) -> None:
-    row = await conn.execute(
-        text("""
-            UPDATE orders SET version = version + 1 WHERE id=:id
-            RETURNING id, status, total, payment_status, version
-        """),
-        {"id": order_id},
-    )
-    await record_event(conn, Order.model_validate(row.mappings().one()), kind, rider)
-
-
 async def resolve(
     conn: AsyncConnection, offer_id: UUID, *, caller: UUID | None = None
 ) -> Offer | None:
     """The sweep may expire a pending offer. Only the owner can accept one."""
-    target = (
-        await conn.execute(
-            text("SELECT rider_id, order_id FROM offers WHERE id=:id"), {"id": offer_id}
-        )
-    ).one_or_none()
-    if target is None or (caller is not None and target.rider_id != caller):
+    # Scope the lookup before taking the order lock. The rider and order on
+    # an offer are immutable. Its state may change while waiting for the lock.
+    result = await conn.execute(
+        text("""
+            SELECT f.rider_id, f.order_id, o.status
+            FROM offers f JOIN orders o ON o.id=f.order_id
+            WHERE f.id=:id AND (CAST(:caller AS uuid) IS NULL OR f.rider_id=:caller)
+            FOR UPDATE OF o
+        """),
+        {"id": offer_id, "caller": caller},
+    )
+    target = result.one_or_none()
+    if target is None:
         if caller is not None:
             raise HTTPException(403, "Access denied")
         return None
 
-    order = await lock_order(conn, target.order_id)
     params = {"id": offer_id, "rider": target.rider_id, "order": target.order_id}
-    await conn.execute(text("SELECT id FROM actors WHERE id=:rider FOR UPDATE"), params)
     state = await conn.scalar(
         text("""
-            SELECT state FROM offers
-            WHERE id=:id AND rider_id=:rider AND order_id=:order FOR UPDATE
+            WITH rider AS MATERIALIZED (
+                SELECT id FROM actors WHERE id=:rider FOR NO KEY UPDATE
+            )
+            SELECT f.state FROM offers f JOIN rider r ON r.id=f.rider_id
+            WHERE f.id=:id AND f.order_id=:order FOR UPDATE OF f
         """),
         params,
     )
     offer = Offer(offer_id=offer_id, order_id=target.order_id)
     if state == "ASSIGNED" and caller is not None:
         return offer
-    if state != "PENDING" or order["status"] != "READY":
+    if state != "PENDING" or target.status != "READY":
         return None
 
     # Sample the database clock after all lock waits. The deadline and GPS
@@ -104,26 +101,31 @@ async def resolve(
                     WHEN :accept THEN 'ASSIGNED'
                 END AS next_state
                 FROM instant, offers f WHERE f.id=:id AND f.state='PENDING'
+            ), resolved AS (
+                UPDATE offers SET state=next_state,
+                    accepted_at=CASE WHEN next_state='ASSIGNED' THEN t END,
+                    released_at=CASE WHEN next_state<>'ASSIGNED' THEN t END
+                FROM decision WHERE id=:id AND state='PENDING' AND next_state IS NOT NULL
+                RETURNING state
+            ), changed AS (
+                UPDATE orders SET version=version+1 FROM resolved WHERE id=:order
+                RETURNING id, version, resolved.state
+            ), logged AS (
+                INSERT INTO order_events (order_id, version, kind, actor_id)
+                SELECT id, version, CASE state
+                    WHEN 'EXPIRED' THEN 'OFFER_EXPIRED'
+                    WHEN 'REVOKED' THEN 'RIDER_OFFLINE'
+                    ELSE 'ASSIGNED'
+                END, :rider FROM changed
+            ), queued AS (
+                INSERT INTO dispatch_jobs (kind, order_id)
+                SELECT 'match', id FROM changed WHERE state IN ('EXPIRED','REVOKED')
             )
-            UPDATE offers SET state=next_state,
-                accepted_at=CASE WHEN next_state='ASSIGNED' THEN t END,
-                released_at=CASE WHEN next_state<>'ASSIGNED' THEN t END
-            FROM decision WHERE id=:id AND state='PENDING' AND next_state IS NOT NULL
-            RETURNING state
+            SELECT state FROM changed
         """),
         {**params, "accept": caller is not None},
     )
-    if outcome is None:
-        return None
-    if outcome == "ASSIGNED":
-        await milestone(conn, target.order_id, target.rider_id, "ASSIGNED")
-        return offer
-    kind = "OFFER_EXPIRED" if outcome == "EXPIRED" else "RIDER_OFFLINE"
-    await milestone(conn, target.order_id, target.rider_id, kind)
-    await conn.execute(
-        text("INSERT INTO dispatch_jobs (kind,order_id) VALUES ('match',:order)"), params
-    )
-    return None
+    return offer if outcome == "ASSIGNED" else None
 
 
 @router.post("/{offer_id}/accept")

@@ -21,9 +21,11 @@ account outside Postgres. The API and worker connect as the application role.
 
 A restaurant moving a paid order to READY inserts the match job in the same
 transaction. Two worker loops claim due jobs with `FOR UPDATE SKIP LOCKED`,
-preferring older ready orders. Matching locks the order, ranks nearby fresh
-riders using PostGIS and locks one rider. It repeats the lookup after waiting.
-A changed result rolls back the candidate savepoint before another attempt.
+preferring older ready orders. Each claim calls `reserve_dispatch` once in
+PostgreSQL. It locks the order, ranks nearby fresh riders using PostGIS,
+locks one rider and repeats the lookup with a fresh snapshot. A changed
+result rolls back the candidate savepoint before another attempt. The
+worker keeps the job lock so it can record backoff if reservation fails.
 
 Pending and assigned offers hold a real slot. Partial unique indexes enforce
 one live offer per order and one per slot. Acceptance, expiry and cancellation
@@ -36,9 +38,10 @@ An assigned rider keeps the slot through pickup.
 
 Supply waits retry after 0.5 to 1.5 seconds, 1 to 3 seconds, then 3 to 5
 seconds. A returning rider or released slot schedules one coalesced wakeup.
-Maintenance advances up to 20 nearby waiting jobs at a time. The next match
-still performs the full eligibility check. Regular GPS pings replace a single
-current fix and do not touch the dispatch queue.
+Maintenance counts free slots and advances that many distinct nearby jobs,
+up to 20 per batch. It skips locked jobs before applying the limit. Each
+match still checks eligibility. Regular GPS pings replace a single current
+fix and do not touch the dispatch queue.
 
 SQL failures roll back to the handler savepoint. The existing job records
 the retry count and is quarantined after five failures. Lock contention and

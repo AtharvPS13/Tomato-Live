@@ -15,12 +15,14 @@ from tomato.config import Settings
 from tomato.db import create_engine
 
 
-async def audit(fleet: Fleet) -> None:
+async def audit(fleet: Fleet, *, burst: bool) -> None:
     async with fleet.db.connect() as conn:
         result = await conn.execute(
             text("""
             WITH history AS (
                 SELECT f.*,r.rider_capacity,
+                    lead(f.offered_at) OVER (PARTITION BY f.order_id ORDER BY f.offered_at)
+                        AS next_offer,
                     tstzrange(f.offered_at, f.released_at, '[)') AS span
                 FROM offers f JOIN actors r ON r.id=f.rider_id
                 JOIN orders o ON o.id=f.order_id WHERE o.customer_id=:customer
@@ -34,12 +36,21 @@ async def audit(fleet: Fleet) -> None:
               count(*) FILTER (WHERE slot_no>rider_capacity OR slot_no<1) AS bad_slots,
               count(*) FILTER (WHERE accepted_at>=expires_at) AS late_accepts,
               count(*) FILTER (WHERE released_at IS NULL) AS live_slots,
+              count(*) FILTER (WHERE state='EXPIRED') AS expired,
+              percentile_cont(0.95) WITHIN GROUP (
+                  ORDER BY extract(epoch FROM next_offer-expires_at)
+              ) FILTER (WHERE state='EXPIRED') AS retry_p95,
               count(*) FILTER (WHERE state='COMPLETED') AS completed
             FROM history
         """),
             {"customer": fleet.customer},
         )
         counts = dict(result.mappings().one())
+        expired = counts.pop("expired")
+        retry_p95 = counts.pop("retry_p95")
+        if expired:
+            assert retry_p95 is not None
+            print(f"{expired} expired offers, p95 expiry to next offer {retry_p95:.3f}s")
         print(counts, flush=True)
         assert counts.pop("completed") == 300 and not any(counts.values())
         stats = (
@@ -48,7 +59,8 @@ async def audit(fleet: Fleet) -> None:
             SELECT count(*) AS delivered,
                 extract(epoch FROM max(placed_at)-min(placed_at)) AS creation_span,
                 extract(epoch FROM max(ready_at)-min(placed_at)) AS ready_span,
-                percentile_cont(0.95) WITHIN GROUP (ORDER BY latency) AS p95_seconds
+                percentile_cont(0.95) WITHIN GROUP (ORDER BY latency) AS p95_seconds,
+                max(latency) AS longest_wait
             FROM (
                 SELECT o.id, o.placed_at, o.ready_at,
                     extract(epoch FROM min(f.offered_at)-o.ready_at) AS latency
@@ -62,14 +74,18 @@ async def audit(fleet: Fleet) -> None:
         ).one()
         assert stats.delivered == 300
         print(f"Creation span {stats.creation_span:.2f}s, all READY in {stats.ready_span:.2f}s")
-        print(f"Delivered {stats.delivered}, p95 READY to first offer {stats.p95_seconds:.3f}s")
+        print(
+            f"Delivered {stats.delivered}, p95 READY to first offer {stats.p95_seconds:.3f}s, "
+            f"max {stats.longest_wait:.3f}s"
+        )
+        if not burst:
+            assert stats.p95_seconds < 2, "Dispatch p95 reached the 2 second limit"
 
 
 async def simulate(fleet: Fleet, burst: bool) -> None:
     started = time.monotonic()
     preparation = asyncio.Semaphore(12)
     submitted: set[UUID] = set()
-    expired = 0
     accepted: dict[UUID, UUID] = {}
     delivered: set[UUID] = set()
     ready: set[UUID] = set()
@@ -123,7 +139,6 @@ async def simulate(fleet: Fleet, burst: bool) -> None:
         print(f"{sequence * 100} GPS writes", flush=True)
 
     async def poll(rider: UUID) -> None:
-        nonlocal expired
         path = f"/api/riders/{rider}/offers"
         headers = fleet.auth(rider)
         response = await fleet.client.get(path, headers=headers)
@@ -137,7 +152,6 @@ async def simulate(fleet: Fleet, burst: bool) -> None:
                     "SELECT state='EXPIRED' AND accepted_at IS NULL FROM offers WHERE id=:id",
                     id=item["offer_id"],
                 )
-                expired += 1
                 continue
             assert reply.status_code == 200 and reply.json() == item, reply.status_code
             assert order not in accepted
@@ -205,9 +219,8 @@ async def simulate(fleet: Fleet, burst: bool) -> None:
         for i in range(300):
             group.create_task(orders(i))
     assert submitted == ready == delivered == accepted.keys()
-    print(f"Expired before acceptance: {expired}")
     print(f"Drained in {time.monotonic() - started:.1f}s", flush=True)
-    await audit(fleet)
+    await audit(fleet, burst=burst)
 
 
 async def main(url: str, burst: bool) -> None:

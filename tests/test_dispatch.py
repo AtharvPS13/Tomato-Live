@@ -5,13 +5,12 @@ from uuid import UUID, uuid4
 
 import pytest
 from httpx import Response
-from sqlalchemy import text
+from sqlalchemy import RowMapping, text
 from sqlalchemy.ext.asyncio import AsyncConnection
 
 from tests.fleet import Fleet
 from tomato import dispatch
 from tomato.offers import resolve
-from tomato.riders import Candidate, nearest_rider
 from tomato.worker import check_worker
 
 pytestmark = [
@@ -131,6 +130,51 @@ async def test_last_slot_wait_and_delivery_wakeup(fleet: Fleet) -> None:
     assert (await inbox(fleet, rider))[0]["order_id"] == str(waiting)
 
 
+async def test_two_riders_wake_distinct_orders_and_skip_locked_jobs(fleet: Fleet) -> None:
+    orders = [await fleet.ready() for _ in range(4)]
+    await fleet.execute(
+        """
+        UPDATE dispatch_jobs SET run_at=now()+interval '1 minute', wait_reason='NO_SUPPLY'
+        WHERE order_id=ANY(:orders)
+        """,
+        orders=orders,
+    )
+    await fleet.execute(
+        "UPDATE dispatch_wakeups SET due_at=now() WHERE rider_id=ANY(:ids)", ids=fleet.riders
+    )
+    async with fleet.db.begin() as blocker:
+        await blocker.execute(
+            text("SELECT id FROM dispatch_jobs WHERE order_id=:id FOR UPDATE"), {"id": orders[0]}
+        )
+        async with fleet.db.begin() as conn:
+            await dispatch.wake_waiters(conn, enable_eval=True)
+        assert (
+            await fleet.value(
+                """
+            SELECT array_agg(order_id ORDER BY id) FROM dispatch_jobs
+            WHERE order_id=ANY(:orders) AND run_at<=clock_timestamp()
+            """,
+                orders=orders,
+            )
+            == orders[1:3]
+        )
+
+
+async def test_untried_rider_has_priority_even_after_cooldown(fleet: Fleet) -> None:
+    first, second = fleet.riders
+    assert (await fleet.ping(second, lat=18.53)).status_code == 200
+    order = await fleet.ready()
+    await match(fleet)
+    old = (await inbox(fleet, first))[0]["offer_id"]
+    await fleet.execute("UPDATE offers SET expires_at=now() WHERE id=:id", id=old)
+    await dispatch.sweep(fleet.db, enable_eval=True)
+    await fleet.execute(
+        "UPDATE offers SET released_at=now()-interval '6 seconds' WHERE id=:id", id=old
+    )
+    await match(fleet)
+    assert (await inbox(fleet, second))[0]["order_id"] == str(order)
+
+
 async def test_expiry_racing_accept_and_old_sweep_after_reassignment(fleet: Fleet) -> None:
     order = await fleet.ready()
     first, second = fleet.riders
@@ -149,6 +193,13 @@ async def test_expiry_racing_accept_and_old_sweep_after_reassignment(fleet: Flee
         await resolve(conn, UUID(old))
     assert (await accept(fleet, first, old)).status_code == 409
     assert (await accept(fleet, second, new)).status_code == 200
+    assert await fleet.value(
+        """
+        SELECT array_agg(kind ORDER BY version) FROM order_events
+        WHERE order_id=:o AND kind IN ('OFFERED', 'OFFER_EXPIRED', 'ASSIGNED')
+        """,
+        o=order,
+    ) == ["OFFERED", "OFFER_EXPIRED", "OFFERED", "ASSIGNED"]
     assert (
         await fleet.value(
             """
@@ -293,16 +344,19 @@ async def test_claim_rollback_and_repeated_failure_quarantine(
     order = await fleet.ready()
     job = await fleet.value("SELECT id FROM dispatch_jobs WHERE order_id=:o", o=order)
     entered = asyncio.Event()
+    reserve = dispatch.reserve
 
-    async def interrupted(conn: AsyncConnection, *args: object) -> None:
+    async def interrupted(conn: AsyncConnection, job: RowMapping) -> None:
+        await reserve(conn, job)
         entered.set()
         await asyncio.Event().wait()
 
-    async def fault(conn: AsyncConnection, *args: object) -> None:
+    async def fault(conn: AsyncConnection, job: RowMapping) -> None:
+        await reserve(conn, job)
         await conn.execute(text("SELECT 1/0"))
 
     with monkeypatch.context() as patch:
-        patch.setattr(dispatch, "milestone", interrupted)
+        patch.setattr(dispatch, "reserve", interrupted)
         task = asyncio.create_task(match(fleet))
         try:
             await asyncio.wait_for(entered.wait(), 5)
@@ -312,7 +366,7 @@ async def test_claim_rollback_and_repeated_failure_quarantine(
             with pytest.raises(asyncio.CancelledError):
                 await task
         assert await fleet.value("SELECT attempts FROM dispatch_jobs WHERE id=:id", id=job) == 0
-        patch.setattr(dispatch, "milestone", fault)
+        patch.setattr(dispatch, "reserve", fault)
         for attempt in range(1, 6):
             await due(fleet, order)
             await match(fleet)
@@ -360,25 +414,77 @@ async def test_process_loss_while_claimed_and_restart(fleet: Fleet) -> None:
         await worker.wait()
 
 
-async def test_rerank_after_rider_moves(fleet: Fleet, monkeypatch: pytest.MonkeyPatch) -> None:
-    await fleet.ready()
+async def test_lock_timeout_defers_without_using_failure_budget(fleet: Fleet) -> None:
+    order = await fleet.ready()
     first, second = fleet.riders
-    calls = 0
-
-    async def moving(conn: AsyncConnection, order: UUID, excluded: list[UUID]) -> Candidate | None:
-        nonlocal calls
-        calls += 1
-        if calls == 2:
-            assert (await fleet.ping(first, lat=19.5)).status_code == 200
-        if calls == 3:
-            async with fleet.db.begin() as probe:
-                await probe.execute(
-                    text("SELECT id FROM actors WHERE id=:r FOR UPDATE NOWAIT"), {"r": first}
-                )
-        return await nearest_rider(conn, order, excluded)
-
-    monkeypatch.setattr(dispatch, "nearest_rider", moving)
+    async with fleet.db.begin() as blocker:
+        await blocker.execute(text("SELECT id FROM actors WHERE id=:id FOR UPDATE"), {"id": first})
+        await match(fleet)
+        assert await fleet.value(
+            """
+            SELECT wait_reason='CONTENTION' AND attempts=0 AND supply_waits=0
+            FROM dispatch_jobs WHERE order_id=:o
+            """,
+            o=order,
+        )
+    assert await inbox(fleet, second) == []
+    await due(fleet, order)
     await match(fleet)
-    assert calls == 4
+    assert (await inbox(fleet, first))[0]["order_id"] == str(order)
+
+
+async def test_evaluation_order_skips_closer_real_rider(fleet: Fleet) -> None:
+    order = await fleet.ready()
+    for rider in fleet.riders:
+        assert (await fleet.ping(rider, lat=18.53)).status_code == 200
+    real = uuid4()
+    try:
+        await fleet.execute(
+            """
+            WITH driver AS (
+                INSERT INTO actors (id, role, username, password_hash, rider_capacity)
+                VALUES (:id, 'rider', :name, 'unused', 1) RETURNING id
+            )
+            INSERT INTO rider_locations (rider_id, position)
+            SELECT driver.id, o.pickup FROM driver, orders o WHERE o.id=:o
+            """,
+            id=real,
+            name=real.hex,
+            o=order,
+        )
+        await match(fleet)
+        assert (await inbox(fleet, fleet.riders[0]))[0]["order_id"] == str(order)
+    finally:
+        await fleet.execute("DELETE FROM orders WHERE id=:id", id=order)
+        await fleet.execute("DELETE FROM actors WHERE id=:id", id=real)
+
+
+async def test_rerank_after_rider_moves(fleet: Fleet) -> None:
+    order = await fleet.ready()
+    first, second = fleet.riders
+    async with fleet.db.begin() as worker:
+        await worker.execute(text("SET LOCAL lock_timeout='8s'"))
+        job = (
+            (
+                await worker.execute(
+                    text("SELECT id, supply_waits FROM dispatch_jobs WHERE order_id=:o FOR UPDATE"),
+                    {"o": order},
+                )
+            )
+            .mappings()
+            .one()
+        )
+        async with asyncio.TaskGroup() as tasks:
+            async with fleet.db.begin() as blocker:
+                lock = text("SELECT id FROM actors WHERE id=:r FOR UPDATE NOWAIT")
+                await blocker.execute(lock, {"r": first})
+                tasks.create_task(dispatch.reserve(worker, job))
+                await wait_for_blocked_connection(blocker)
+                # A GPS ping must not wait for the profile lock.
+                async with asyncio.timeout(5):
+                    assert (await fleet.ping(first, lat=19.5)).status_code == 200
+        # The first profile was released even though the job is still uncommitted.
+        async with fleet.db.begin() as probe:
+            await probe.execute(lock, {"r": first})
     assert await inbox(fleet, first) == []
     assert len(await inbox(fleet, second)) == 1
