@@ -1,0 +1,384 @@
+import asyncio
+import os
+import sys
+from uuid import UUID, uuid4
+
+import pytest
+from httpx import Response
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncConnection
+
+from tests.fleet import Fleet
+from tomato import dispatch
+from tomato.offers import resolve
+from tomato.riders import Candidate, nearest_rider
+from tomato.worker import check_worker
+
+pytestmark = [
+    pytest.mark.anyio,
+    pytest.mark.integration,
+    pytest.mark.skipif(os.environ.get("RUN_INTEGRATION") != "1", reason="requires PostGIS"),
+    pytest.mark.parametrize("client", [True], indirect=True),
+]
+
+
+async def match(fleet: Fleet) -> None:
+    assert await dispatch.match_once(fleet.db, enable_eval=True)
+
+
+async def inbox(fleet: Fleet, rider: UUID) -> list[dict[str, str]]:
+    result = await fleet.client.get(f"/api/riders/{rider}/offers", headers=fleet.auth(rider))
+    assert result.status_code == 200 and result.headers["cache-control"] == "no-store"
+    assert set(result.json()) == {"offers"}
+    items: list[dict[str, str]] = result.json()["offers"]
+    return items
+
+
+async def accept(fleet: Fleet, rider: UUID, offer: str) -> Response:
+    return await fleet.client.post(
+        f"/api/riders/{rider}/offers/{offer}/accept", headers=fleet.auth(rider)
+    )
+
+
+async def due(fleet: Fleet, order: UUID) -> None:
+    await fleet.execute("UPDATE dispatch_jobs SET run_at=now() WHERE order_id=:o", o=order)
+
+
+async def test_owner_only_and_two_simultaneous_accepts(fleet: Fleet) -> None:
+    order = await fleet.ready()
+    first, second = fleet.riders
+    assert not await dispatch.match_once(fleet.db, enable_eval=False)
+    await match(fleet)
+    items = await inbox(fleet, first)
+    offer = items[0]["offer_id"]
+    assert items == [{"order_id": str(order), "offer_id": offer}]
+    assert await inbox(fleet, second) == []
+    assert await fleet.value(
+        """
+        SELECT expires_at-offered_at BETWEEN interval '30 seconds' AND interval '30.1 seconds'
+        FROM offers WHERE id=:id
+    """,
+        id=offer,
+    )
+    url = f"/api/riders/{first}/offers"
+    for actor in (second, fleet.customer, fleet.restaurant):
+        assert (await fleet.client.get(url, headers=fleet.auth(actor))).status_code == 403
+        assert (
+            await fleet.client.post(f"{url}/{offer}/accept", headers=fleet.auth(actor))
+        ).status_code == 403
+    assert (await accept(fleet, second, offer)).status_code == 403
+    assert (await accept(fleet, first, str(uuid4()))).status_code == 403
+    assert (await fleet.move(order, first, "PICKED_UP")).status_code == 403
+    responses = await asyncio.gather(accept(fleet, first, offer), accept(fleet, first, offer))
+    assert all(r.status_code == 200 and r.json() == items[0] for r in responses)
+    assert await inbox(fleet, first) == []
+    assert (
+        await fleet.value(
+            """
+        SELECT count(*) FROM order_events WHERE order_id=:o AND kind='ASSIGNED'
+    """,
+            o=order,
+        )
+        == 1
+    )
+    assert await fleet.value(
+        """
+        SELECT state='ASSIGNED' AND accepted_at<expires_at FROM offers WHERE id=:id
+    """,
+        id=offer,
+    )
+    assert (await fleet.move(order, first, "PICKED_UP")).status_code == 200
+    assert (await fleet.move(order, first, "DELIVERED")).status_code == 200
+    assert (await accept(fleet, first, offer)).status_code == 409
+    assert await fleet.value("SELECT state FROM offers WHERE id=:id", id=offer) == "COMPLETED"
+
+
+@pytest.mark.parametrize("fleet", [(1, 1)], indirect=True)
+async def test_last_slot_wait_and_delivery_wakeup(fleet: Fleet) -> None:
+    rider = fleet.riders[0]
+    first, second = await fleet.ready(), await fleet.ready()
+    await asyncio.gather(match(fleet), match(fleet))
+    items = await inbox(fleet, rider)
+    assert len(items) == 1 and items[0]["order_id"] in {str(first), str(second)}
+    winner = UUID(items[0]["order_id"])
+    waiting = second if winner == first else first
+    assert await fleet.value(
+        """
+        SELECT attempts=0 AND supply_waits=1 AND wait_reason='NO_SUPPLY'
+            AND run_at>ready_at FROM dispatch_jobs j JOIN orders o ON j.order_id=o.id
+        WHERE j.order_id=:o
+    """,
+        o=waiting,
+    )
+    assert (await accept(fleet, rider, items[0]["offer_id"])).status_code == 200
+    assert (await fleet.move(winner, rider, "PICKED_UP")).status_code == 200
+    for _ in range(6):
+        await due(fleet, waiting)
+        await match(fleet)
+    assert await fleet.value(
+        """
+        SELECT attempts=0 AND supply_waits=7 AND failed_at IS NULL
+        FROM dispatch_jobs WHERE order_id=:o
+    """,
+        o=waiting,
+    )
+    await fleet.execute("DELETE FROM dispatch_wakeups WHERE rider_id=:r", r=rider)
+    assert (await fleet.move(winner, rider, "DELIVERED")).status_code == 200
+    await fleet.execute("UPDATE dispatch_wakeups SET due_at=now() WHERE rider_id=:r", r=rider)
+    async with fleet.db.begin() as conn:
+        await dispatch.wake_waiters(conn, enable_eval=True)
+    await match(fleet)
+    assert (await inbox(fleet, rider))[0]["order_id"] == str(waiting)
+
+
+async def test_expiry_racing_accept_and_old_sweep_after_reassignment(fleet: Fleet) -> None:
+    order = await fleet.ready()
+    first, second = fleet.riders
+    await match(fleet)
+    old = (await inbox(fleet, first))[0]["offer_id"]
+    await fleet.execute("UPDATE offers SET expires_at=now() WHERE id=:id", id=old)
+    assert await inbox(fleet, first) == []
+    late, _ = await asyncio.gather(
+        accept(fleet, first, old), dispatch.sweep(fleet.db, enable_eval=True)
+    )
+    assert late.status_code == 409
+    assert await fleet.value("SELECT state FROM offers WHERE id=:id", id=old) == "EXPIRED"
+    await match(fleet)
+    new = (await inbox(fleet, second))[0]["offer_id"]
+    async with fleet.db.begin() as conn:
+        await resolve(conn, UUID(old))
+    assert (await accept(fleet, first, old)).status_code == 409
+    assert (await accept(fleet, second, new)).status_code == 200
+    assert (
+        await fleet.value(
+            """
+        SELECT count(*) FROM offers WHERE order_id=:o AND released_at IS NULL
+    """,
+            o=order,
+        )
+        == 1
+    )
+    assert (
+        await fleet.value(
+            """
+        SELECT count(*) FROM dispatch_jobs WHERE order_id=:o
+    """,
+            o=order,
+        )
+        == 0
+    )
+
+
+async def wait_for_blocked_connection(conn: AsyncConnection) -> None:
+    async with asyncio.timeout(15):
+        while True:
+            blocked = await conn.scalar(
+                text("""
+                SELECT EXISTS (SELECT 1 FROM pg_locks
+                    WHERE NOT granted AND pg_backend_pid()=ANY(pg_blocking_pids(pid)))
+            """)
+            )
+            if blocked:
+                return
+            await asyncio.sleep(0.01)
+
+
+async def test_waiting_for_order_lock_does_not_extend_expiry(fleet: Fleet) -> None:
+    order = await fleet.ready()
+    rider = fleet.riders[0]
+    await match(fleet)
+    offer = (await inbox(fleet, rider))[0]["offer_id"]
+    async with fleet.db.begin() as conn:
+        await conn.execute(text("SELECT id FROM orders WHERE id=:o FOR UPDATE"), {"o": order})
+        task = asyncio.create_task(accept(fleet, rider, offer))
+        try:
+            await wait_for_blocked_connection(conn)
+            await conn.execute(
+                text("UPDATE offers SET expires_at=clock_timestamp() WHERE id=:id"), {"id": offer}
+            )
+        except BaseException:
+            task.cancel()
+            raise
+    assert (await task).status_code == 409
+    assert await fleet.value("SELECT state FROM offers WHERE id=:id", id=offer) == "EXPIRED"
+
+
+@pytest.mark.parametrize("by_sweep", [False, True])
+async def test_offline_pending_rematches_but_assigned_stays(fleet: Fleet, by_sweep: bool) -> None:
+    await fleet.ready()
+    first, second = fleet.riders
+    await match(fleet)
+    offer = (await inbox(fleet, first))[0]["offer_id"]
+    stale = "UPDATE rider_locations SET received_at=now()-interval '61 seconds' WHERE rider_id=:r"
+    await fleet.execute(stale, r=first)
+    assert await inbox(fleet, first) == []
+    if by_sweep:
+        await dispatch.sweep(fleet.db, enable_eval=True)
+    assert (await accept(fleet, first, offer)).status_code == 409
+    assert await fleet.value("SELECT state FROM offers WHERE id=:id", id=offer) == "REVOKED"
+    await match(fleet)
+    new = (await inbox(fleet, second))[0]["offer_id"]
+    assert (await accept(fleet, second, new)).status_code == 200
+    await fleet.execute(stale, r=second)
+    await dispatch.sweep(fleet.db, enable_eval=True)
+    assert await fleet.value("SELECT state FROM offers WHERE id=:id", id=new) == "ASSIGNED"
+
+
+@pytest.mark.parametrize("fleet", [(1, 2)], indirect=True)
+async def test_two_slots_pending_assigned_and_cancelled(fleet: Fleet) -> None:
+    rider = fleet.riders[0]
+    first, second, third = [await fleet.ready() for _ in range(3)]
+    await match(fleet)
+    accepted = (await inbox(fleet, rider))[0]["offer_id"]
+    assert (await accept(fleet, rider, accepted)).status_code == 200
+    await match(fleet)
+    await match(fleet)
+    assert await fleet.value(
+        """
+        SELECT array_agg(slot_no ORDER BY slot_no) FROM offers
+        WHERE rider_id=:r AND released_at IS NULL
+    """,
+        r=rider,
+    ) == [1, 2]
+    pending = (await inbox(fleet, rider))[0]
+    assert pending["order_id"] == str(second)
+    for order in (first, second):
+        assert (
+            await fleet.move(order, fleet.restaurant, "CANCELLED", reason="Closed")
+        ).status_code == 200
+    assert (await accept(fleet, rider, pending["offer_id"])).status_code == 409
+    await due(fleet, third)
+    await match(fleet)
+    assert await fleet.value("SELECT slot_no FROM offers WHERE order_id=:o", o=third) == 1
+
+
+@pytest.mark.parametrize("fleet", [(1, 1)], indirect=True)
+async def test_retry_timed_out_rider_only_after_cooldown(fleet: Fleet) -> None:
+    order = await fleet.ready()
+    rider = fleet.riders[0]
+    await match(fleet)
+    old = (await inbox(fleet, rider))[0]["offer_id"]
+    await fleet.execute("UPDATE offers SET expires_at=now() WHERE id=:id", id=old)
+    await dispatch.sweep(fleet.db, enable_eval=True)
+    await match(fleet)
+    assert await inbox(fleet, rider) == []
+    await fleet.execute(
+        "UPDATE offers SET released_at=now()-interval '5 seconds' WHERE id=:id", id=old
+    )
+    await due(fleet, order)
+    await match(fleet)
+    new = (await inbox(fleet, rider))[0]["offer_id"]
+    assert new != old
+    assert await fleet.value("SELECT attempt_round FROM offers WHERE id=:id", id=new) == 2
+
+
+async def test_cancelled_or_already_offered_job_is_discarded(fleet: Fleet) -> None:
+    cancelled = await fleet.ready()
+    assert (
+        await fleet.move(cancelled, fleet.restaurant, "CANCELLED", reason="Closed")
+    ).status_code == 200
+    await match(fleet)
+    order = await fleet.ready()
+    await match(fleet)
+    await fleet.execute("INSERT INTO dispatch_jobs(kind,order_id) VALUES ('match',:o)", o=order)
+    await match(fleet)
+    assert not await dispatch.match_once(fleet.db, enable_eval=True)
+    assert await fleet.value("SELECT count(*) FROM offers WHERE order_id=:o", o=order) == 1
+    assert await fleet.value("SELECT count(*) FROM offers WHERE order_id=:o", o=cancelled) == 0
+
+
+async def test_claim_rollback_and_repeated_failure_quarantine(
+    fleet: Fleet, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    order = await fleet.ready()
+    job = await fleet.value("SELECT id FROM dispatch_jobs WHERE order_id=:o", o=order)
+    entered = asyncio.Event()
+
+    async def interrupted(conn: AsyncConnection, *args: object) -> None:
+        entered.set()
+        await asyncio.Event().wait()
+
+    async def fault(conn: AsyncConnection, *args: object) -> None:
+        await conn.execute(text("SELECT 1/0"))
+
+    with monkeypatch.context() as patch:
+        patch.setattr(dispatch, "milestone", interrupted)
+        task = asyncio.create_task(match(fleet))
+        try:
+            await asyncio.wait_for(entered.wait(), 5)
+            assert not await dispatch.match_once(fleet.db, enable_eval=True)
+        finally:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        assert await fleet.value("SELECT attempts FROM dispatch_jobs WHERE id=:id", id=job) == 0
+        patch.setattr(dispatch, "milestone", fault)
+        for attempt in range(1, 6):
+            await due(fleet, order)
+            await match(fleet)
+            assert (
+                await fleet.value("SELECT attempts FROM dispatch_jobs WHERE id=:id", id=job)
+                == attempt
+            )
+            assert await fleet.value("SELECT count(*) FROM offers WHERE order_id=:o", o=order) == 0
+    assert await fleet.value("SELECT failed_at IS NOT NULL FROM dispatch_jobs WHERE id=:id", id=job)
+    stranded = await fleet.ready()
+    await fleet.execute("DELETE FROM dispatch_jobs WHERE order_id=:o", o=stranded)
+    async with fleet.db.begin() as conn:
+        await dispatch.reconcile(conn, enable_eval=True)
+    await match(fleet)
+    assert not await dispatch.match_once(fleet.db, enable_eval=True)
+    assert await fleet.value("SELECT count(*) FROM offers WHERE order_id=:o", o=stranded) == 1
+    assert await fleet.value("SELECT count(*) FROM offers WHERE order_id=:o", o=order) == 0
+
+
+async def test_process_loss_while_claimed_and_restart(fleet: Fleet) -> None:
+    order = await fleet.ready()
+    first = fleet.riders[0]
+    async with fleet.db.begin() as conn:
+        await conn.execute(text("SELECT id FROM actors WHERE id=:id FOR UPDATE"), {"id": first})
+        worker = await asyncio.create_subprocess_exec(sys.executable, "-m", "tomato.worker")
+        try:
+            await wait_for_blocked_connection(conn)
+        finally:
+            worker.kill()
+            await worker.wait()
+    assert await fleet.value("SELECT count(*) FROM dispatch_jobs WHERE order_id=:o", o=order) == 1
+    assert await fleet.value("SELECT count(*) FROM offers WHERE order_id=:o", o=order) == 0
+    worker = await asyncio.create_subprocess_exec(sys.executable, "-m", "tomato.worker")
+    try:
+        async with asyncio.timeout(15):
+            while True:
+                pending = await inbox(fleet, first)
+                if pending:
+                    break
+                await asyncio.sleep(0.05)
+        assert len(pending) == 1 and pending[0]["order_id"] == str(order)
+        await check_worker(fleet.db)
+    finally:
+        worker.terminate()
+        await worker.wait()
+
+
+async def test_rerank_after_rider_moves(fleet: Fleet, monkeypatch: pytest.MonkeyPatch) -> None:
+    await fleet.ready()
+    first, second = fleet.riders
+    calls = 0
+
+    async def moving(conn: AsyncConnection, order: UUID, excluded: list[UUID]) -> Candidate | None:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            assert (await fleet.ping(first, lat=19.5)).status_code == 200
+        if calls == 3:
+            async with fleet.db.begin() as probe:
+                await probe.execute(
+                    text("SELECT id FROM actors WHERE id=:r FOR UPDATE NOWAIT"), {"r": first}
+                )
+        return await nearest_rider(conn, order, excluded)
+
+    monkeypatch.setattr(dispatch, "nearest_rider", moving)
+    await match(fleet)
+    assert calls == 4
+    assert await inbox(fleet, first) == []
+    assert len(await inbox(fleet, second)) == 1

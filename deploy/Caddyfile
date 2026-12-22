@@ -12,5 +12,10 @@
 		max_size 65536
 	}
 
-	reverse_proxy api:8000
+	reverse_proxy api:8000 {
+		transport http {
+			# Retire idle connections before Uvicorn closes them between GPS batches.
+			keepalive 2s
+		}
+	}
 }

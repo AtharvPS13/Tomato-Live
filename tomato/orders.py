@@ -53,9 +53,7 @@ class StatusChange(BaseModel):
         return self
 
 
-async def transact(
-    db: AsyncEngine, operation: Callable[[AsyncConnection], Awaitable[Order]]
-) -> Order:
+async def transact[T](db: AsyncEngine, operation: Callable[[AsyncConnection], Awaitable[T]]) -> T:
     """Retry the whole transaction only after PostgreSQL aborts a lock wait or deadlock."""
     for attempt in range(3):
         try:

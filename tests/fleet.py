@@ -39,7 +39,7 @@ class Fleet:
             json={"status": status, **extra},
         )
 
-    async def ready(self) -> UUID:
+    async def create_order(self) -> UUID:
         response = await self.client.post(
             "/api/orders",
             headers=self.auth(self.customer) | {"Idempotency-Key": uuid4().hex},
@@ -50,7 +50,9 @@ class Fleet:
             },
         )
         assert response.status_code == 201
-        order = UUID(response.json()["id"])
+        return UUID(response.json()["id"])
+
+    async def pay_and_prepare(self, order: UUID) -> None:
         raw = json.dumps(
             {
                 "type": "payment.succeeded",
@@ -70,6 +72,10 @@ class Fleet:
         assert paid.status_code == 200
         for stage in ("ACCEPTED", "READY"):
             assert (await self.move(order, self.restaurant, stage)).status_code == 200
+
+    async def ready(self) -> UUID:
+        order = await self.create_order()
+        await self.pay_and_prepare(order)
         return order
 
     async def execute(self, sql: str, **params: object) -> None:
