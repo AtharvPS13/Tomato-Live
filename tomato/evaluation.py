@@ -71,6 +71,14 @@ async def create_actors(
     response.headers["Cache-Control"] = "no-store"
     async with db.begin() as conn:
         riders = await insert_actors(conn, Role.RIDER, data.riders, data.near, data.rider_capacity)
+        if riders:
+            await conn.execute(
+                text("""
+                    INSERT INTO rider_locations (rider_id, position)
+                    SELECT id, origin FROM actors WHERE id = ANY(:ids)
+                """),
+                {"ids": riders},
+            )
         restaurants = await insert_actors(conn, Role.RESTAURANT, data.restaurants, data.near)
         customers = await insert_actors(conn, Role.CUSTOMER, data.customers, data.near)
 

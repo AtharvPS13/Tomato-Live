@@ -4,10 +4,12 @@ from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 from tomato.config import Settings
 
 
-def create_engine(settings: Settings) -> AsyncEngine:
+def create_engine(settings: Settings, *, pool_size: int = 10) -> AsyncEngine:
     return create_async_engine(
         settings.database_url,
         pool_pre_ping=True,
+        pool_size=pool_size,
+        max_overflow=0,
         pool_timeout=3,
         connect_args={"connect_timeout": 3},
         hide_parameters=True,
@@ -21,6 +23,6 @@ async def check_database(engine: AsyncEngine) -> None:
                 "SELECT postgis_version(), 'dispatch_jobs'::regclass, "
                 "'actors'::regclass, 'rider_slots'::regclass, 'orders'::regclass, "
                 "'order_requests'::regclass, 'order_events'::regclass, 'offers'::regclass, "
-                "'payment_events'::regclass"
+                "'payment_events'::regclass, 'rider_locations'::regclass"
             )
         )

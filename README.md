@@ -137,6 +137,18 @@ reused event ID or second confirmation for the same order returns 409.
 Success changes payment to `PAID`. The restaurant must still accept the order.
 A late payment on a cancelled order goes to reconciliation and leaves it cancelled.
 
+## Rider location
+
+Send `POST /api/riders/{id}/location` with the rider's bearer token and
+`{"lat":18.52,"lng":73.86,"sequence":42}` every five seconds. The server
+returns `received_at` and `revision` after commit. The optional sequence
+must increase. Older or repeated numbers return 409 without refreshing GPS.
+Without a sequence, the database uses receipt order.
+
+Evaluation riders start at `near`. A rider needs a ping less than 60 seconds
+old and a free slot. Dispatch ranks enabled riders within 3,000 metres of
+the pickup by spherical distance, breaking ties by rider ID.
+
 ## Development
 
 Use Python 3.12 and uv for local checks.

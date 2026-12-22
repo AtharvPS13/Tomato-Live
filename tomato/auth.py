@@ -101,15 +101,20 @@ async def find_actor(db: AsyncEngine, actor_id: UUID, enable_eval: bool) -> Acto
     return Actor(id=actor_id, role=Role(role)) if role else None
 
 
-async def current_actor(
-    request: Request,
-    db: Database,
+async def token_claims(
     secret: SigningKey,
     credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)],
 ) -> Actor:
     if credentials is None:
         raise unauthorized()
-    actor = decode_token(credentials.credentials, secret)
+    return decode_token(credentials.credentials, secret)
+
+
+# The caller must also check active account and evaluation scope in the database.
+TokenClaims = Annotated[Actor, Depends(token_claims)]
+
+
+async def current_actor(request: Request, db: Database, actor: TokenClaims) -> Actor:
     current = await find_actor(db, actor.id, request.app.state.enable_eval)
     if current != actor:
         raise unauthorized()
