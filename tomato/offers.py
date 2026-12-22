@@ -106,9 +106,16 @@ async def resolve(
                     accepted_at=CASE WHEN next_state='ASSIGNED' THEN t END,
                     released_at=CASE WHEN next_state<>'ASSIGNED' THEN t END
                 FROM decision WHERE id=:id AND state='PENDING' AND next_state IS NOT NULL
-                RETURNING state
+                RETURNING state, accepted_at
             ), changed AS (
-                UPDATE orders SET version=version+1 FROM resolved WHERE id=:order
+                UPDATE orders SET version=version+1,
+                    initial_eta_at=coalesce(initial_eta_at, CASE WHEN state='ASSIGNED' THEN
+                        resolved.accepted_at + make_interval(mins => (
+                            SELECT travel_minutes(pickup,dropoff,l.position,false,l.speed_kmh)
+                            FROM rider_locations l WHERE l.rider_id=:rider
+                        ))
+                    END)
+                FROM resolved WHERE id=:order
                 RETURNING id, version, resolved.state
             ), logged AS (
                 INSERT INTO order_events (order_id, version, kind, actor_id)

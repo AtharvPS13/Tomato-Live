@@ -43,6 +43,13 @@ jobs:
             --data-binary @- http://127.0.0.1:8080/api/payments/webhook)
           test "$status" = 413
           docker compose exec -T worker python -m tomato.worker --check
+      - name: Track a delivery through Caddy
+        run: |
+          export ENABLE_EVAL=true
+          export WEBHOOK_SECRET=$(openssl rand -hex 32)
+          docker compose up -d --wait --no-deps api worker
+          docker compose run --rm --no-deps -e ENABLE_EVAL -e WEBHOOK_SECRET checks \
+            python -m tests.tracking_proxy --url http://proxy:8080
       - if: failure()
         run: docker compose logs --tail 100
       - if: always()

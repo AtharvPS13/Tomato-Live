@@ -34,6 +34,25 @@ lock acquisition decides if a rider is still online and within the deadline.
 A separate half-second sweep processes expired and offline pending offers.
 An assigned rider keeps the slot through pickup.
 
+## Tracking
+
+Each API process uses one dedicated PostgreSQL LISTEN connection. Triggers
+publish an order ID on commit for a milestone or an assigned rider's fix.
+The API registers a watcher before reading its first snapshot. It batches
+up to 100 reads per query and verifies the active customer and ownership
+on each read. Waiting streams hold no database connections.
+
+Each watcher has one wake flag. The worker handling the stream fetches the
+latest position and replays durable milestones from the order version.
+A three-second check catches missed notifications and stale locations.
+Slow writes time out after five seconds. Clients resume with Last-Event-ID.
+
+The order_tracking view exposes a fresh position only for assigned orders.
+The initial delivery target is saved at assignment. Estimates use spherical
+distance with a 1.25 route factor and start at 20 km/h. A speed sample
+between 3 and 60 km/h over 2 to 30 seconds has a 25% weight. A gap of
+60 seconds resets that estimate. The calculation has no traffic feed.
+
 ## Overload and recovery
 
 Supply waits retry after 0.5 to 1.5 seconds, 1 to 3 seconds, then 3 to 5

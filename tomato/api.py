@@ -8,10 +8,11 @@ from fastapi import FastAPI, HTTPException, Response
 from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 from sqlalchemy.exc import SQLAlchemyError
 
-from tomato import accounts, auth, evaluation, offers, orders, payments, riders
+from tomato import accounts, auth, evaluation, offers, orders, payments, riders, tracking
 from tomato.config import Settings
 from tomato.db import check_database, create_engine
 from tomato.errors import ErrorResponse, install_handlers
+from tomato.tracking_hub import TrackingHub
 
 logger = logging.getLogger("uvicorn.error")
 
@@ -26,7 +27,8 @@ def create_app() -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         try:
-            yield
+            async with app.state.tracking.running():
+                yield
         finally:
             await engine.dispose()
 
@@ -34,6 +36,7 @@ def create_app() -> FastAPI:
 
     app.state.gps_writes = asyncio.Semaphore(4)
     app.state.engine = engine
+    app.state.tracking = TrackingHub(engine, settings)
     app.state.jwt_secret = secret
     app.state.enable_eval = settings.enable_eval
     app.state.webhook_secret = settings.webhook_secret
@@ -46,6 +49,7 @@ def create_app() -> FastAPI:
         payments.router,
         riders.router,
         offers.router,
+        tracking.router,
     ):
         app.include_router(router, responses={422: {"model": ErrorResponse}})
     if settings.enable_eval:

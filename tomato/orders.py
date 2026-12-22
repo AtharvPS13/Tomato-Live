@@ -178,10 +178,9 @@ async def read_order(order_id: UUID, actor: CurrentActor, db: Database) -> Order
     async with db.connect() as conn:
         result = await conn.execute(
             text("""
-                SELECT o.id, o.status, o.total, o.payment_status, o.version,
-                       o.customer_id, o.restaurant_id, a.rider_id
-                FROM orders o LEFT JOIN offers a ON a.order_id = o.id AND a.state = 'ASSIGNED'
-                WHERE o.id = :id
+                SELECT id, status, total, payment_status, version,
+                       customer_id, restaurant_id, rider_id
+                FROM order_tracking WHERE id = :id
             """),
             {"id": order_id},
         )

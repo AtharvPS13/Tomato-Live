@@ -1,7 +1,7 @@
 # Tomato Live
 
 Food delivery backend with authenticated orders, signed payment confirmations,
-rider locations and worker-driven dispatch.
+rider dispatch and live delivery tracking.
 
 ## Run locally
 
@@ -167,6 +167,43 @@ Expired or offline pending offers go back to matching. The worker tries other
 eligible riders before starting another round after a five-second cooldown.
 When all slots are busy, orders stay `READY` and retry with backoff.
 
+## Live tracking
+
+Only the customer who placed the order can open its event stream. Use an
+HTTP client that supports bearer headers. Keep the token out of the URL.
+
+```bash
+curl -N -H "Authorization: Bearer $CUSTOMER_TOKEN" \
+  "http://localhost:8080/api/orders/$ORDER_ID/track"
+```
+
+The first event contains the current order. For example, after assignment
+a customer might receive the following snapshot.
+
+```text
+id: 6
+event: snapshot
+data: {"order_id":"86516f9b-662e-419a-aed8-240dd53514f9","status":"READY","payment_status":"PAID","version":6,"assigned":true,"location":{"lat":18.52,"lng":73.86},"location_revision":9,"location_received_at":"2026-12-22T12:00:00+00:00","gps_stale":false,"eta_minutes":8,"eta_reason":null}
+
+```
+
+Save the last numeric event ID. Reconnect with the same URL and add
+`-H "Last-Event-ID: 6"`. The server replays missed `milestone` events
+in order, then sends a fresh snapshot. Each milestone has a version, kind
+and occurrence time. An invalid cursor, a history gap or more than 64 missed
+events produces a `reset` containing current state. Replace local state on reset.
+
+An `update` has the same fields as a snapshot. A GPS change advances only
+`location_revision`. Pending riders stay private. After 60 seconds without
+a fix, `gps_stale` becomes true and the timestamp remains available, with
+null location and ETA. Delivery and cancellation clear tracking data and
+close the stream. Reconnect with a fresh token after expiry.
+
+ETA starts at assignment and includes the approach, two minutes for handoff
+and travel to the delivery pin. After pickup only the last leg remains.
+`eta_reason` explains a missing estimate, for example `SEARCHING_FOR_RIDER`
+or `STALE_GPS`. Estimates use distance and recent rider speed.
+
 ## Development
 
 Use Python 3.12 and uv for local checks.
@@ -188,6 +225,20 @@ docker compose run --rm --no-deps checks
 
 Use `uv sync --locked --group load` to install Locust. No model key or
 payment credentials are needed for startup or tests.
+
+### Tracking through Caddy
+
+On a disposable stack with the regular checks image built, run the following
+smoke test. It creates a separate test order and checks authorization,
+replay, movement, pickup, delivery and stream closure.
+
+```bash
+export ENABLE_EVAL=true
+export WEBHOOK_SECRET=$(openssl rand -hex 32)
+docker compose up -d --build --wait
+docker compose run --rm --no-deps -e ENABLE_EVAL -e WEBHOOK_SECRET checks \
+  python -m tests.tracking_proxy --url http://proxy:8080
+```
 
 ## Dispatch load test
 
