@@ -124,13 +124,17 @@ async def sweep(engine: AsyncEngine, *, enable_eval: bool) -> None:
             logger.warning("Retrying offer %s after %s", offer_id, type(exc).__name__)
 
 
+# Materialize both locking selections before modifying their source rows.
+# A nested-loop rescan of LIMIT ... SKIP LOCKED can otherwise pick more rows
+# as earlier targets are deleted or updated by this same statement.
 SUPPLY = """
-signals AS (
-    DELETE FROM dispatch_wakeups WHERE rider_id IN (
-        SELECT w.rider_id FROM dispatch_wakeups w JOIN actors a ON a.id=w.rider_id
-        WHERE w.due_at<=statement_timestamp() AND (NOT a.is_eval OR :enable_eval)
-        ORDER BY w.due_at, w.rider_id LIMIT 20 FOR UPDATE OF w SKIP LOCKED
-    ) RETURNING rider_id
+due_signals AS MATERIALIZED (
+    SELECT w.rider_id FROM dispatch_wakeups w JOIN actors a ON a.id=w.rider_id
+    WHERE w.due_at<=statement_timestamp() AND (NOT a.is_eval OR :enable_eval)
+    ORDER BY w.due_at, w.rider_id LIMIT 20 FOR UPDATE OF w SKIP LOCKED
+), signals AS (
+    DELETE FROM dispatch_wakeups w USING due_signals d
+    WHERE w.rider_id=d.rider_id RETURNING w.rider_id
 ), available AS (
     SELECT w.rider_id,a.is_eval,count(*) AS free
     FROM signals w JOIN rider_slots s USING (rider_id)
@@ -150,7 +154,7 @@ ORDINARY_WAKE = text(
     "WITH "
     + SUPPLY
     + """
-UPDATE dispatch_jobs SET run_at=statement_timestamp() WHERE id IN (
+, selected_jobs AS MATERIALIZED (
     SELECT j.id FROM dispatch_jobs j JOIN orders o ON o.id=j.order_id
     JOIN actors a ON a.id=o.restaurant_id
     WHERE j.kind='match' AND j.wait_reason='NO_SUPPLY' AND j.failed_at IS NULL
@@ -163,6 +167,8 @@ UPDATE dispatch_jobs SET run_at=statement_timestamp() WHERE id IN (
     LIMIT (SELECT least(20,coalesce(sum(free),0)) FROM supply)
     FOR UPDATE OF j SKIP LOCKED
 )
+UPDATE dispatch_jobs j SET run_at=statement_timestamp()
+FROM selected_jobs s WHERE j.id=s.id
 """
 )
 
