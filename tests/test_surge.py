@@ -10,6 +10,7 @@ from sqlalchemy import text
 
 from tests.fleet import Fleet
 from tomato import dispatch
+from tomato.riders import PICKUP_RADIUS_M
 
 pytestmark = [
     pytest.mark.anyio,
@@ -77,13 +78,24 @@ async def wake(fleet: Fleet, enabled: bool = True) -> None:
         await dispatch.wake_waiters(conn, enable_eval=True, enable_surge_wakeups=enabled)
 
 
+async def apply_surge_policy(fleet: Fleet) -> None:
+    # Test the exact ranking independently of a busy runner taking the valid
+    # timeout fallback. The worker budget and fallback have separate tests.
+    async with fleet.db.begin() as conn:
+        await dispatch.limits(conn)
+        await conn.execute(dispatch.SURGE_WAKE, {"radius": PICKUP_RADIUS_M, "enable_eval": True})
+
+
 @pytest.mark.parametrize("enabled", [False, True])
 async def test_separated_areas(fleet: Fleet, enabled: bool) -> None:
     far = await pickup(fleet, 18.62)
     await position(fleet, fleet.riders[1], 18.62)
     old, older, quiet = await fleet.ready(), await fleet.ready(), await far.ready()
     await waiting(fleet, [old, older, quiet])
-    await wake(fleet, enabled)
+    if enabled:
+        await apply_surge_policy(fleet)
+    else:
+        await wake(fleet, False)
     assert await due(fleet) == ({old, quiet} if enabled else {old, older})
 
 
@@ -102,7 +114,7 @@ async def test_prioritize_only_reachable_rider_before_shared_pickup(fleet: Fleet
     far = await pickup(fleet, 18.56)
     flexible, left, right = await middle.ready(), await fleet.ready(), await far.ready()
     await same_band(fleet, [flexible, left, right])
-    await wake(fleet)
+    await apply_surge_policy(fleet)
     assert await due(fleet) == {left, right}
     assert (
         await fleet.value("SELECT count(*) FROM offers WHERE rider_id=ANY(:ids)", ids=fleet.riders)
@@ -120,7 +132,7 @@ async def test_pressure_within_age_band_and_no_starvation(fleet: Fleet, older: b
         await fleet.execute(
             "UPDATE orders SET ready_at=ready_at-interval '3 seconds' WHERE id=:o", o=quiet
         )
-    await wake(fleet)
+    await apply_surge_policy(fleet)
     assert await due(fleet) == {quiet if older else hot}
 
 
@@ -219,6 +231,30 @@ async def test_real_supply_cannot_advance_evaluation_job(fleet: Fleet) -> None:
         await fleet.execute("DELETE FROM actors WHERE id=:id", id=real)
 
 
+async def test_worker_applies_surge_budget_and_restores_outer_timeout(
+    fleet: Fleet, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    order = await fleet.ready()
+    await waiting(fleet, [order])
+    # Record the active limit from inside the optional statement. A fallback
+    # rolls the setting back, so this also checks the successful worker path.
+    monkeypatch.setattr(
+        dispatch,
+        "SURGE_WAKE",
+        text(
+            "SELECT set_config('tomato.observed_limit',current_setting('statement_timeout'),true)"
+        ),
+    )
+    async with fleet.db.begin() as conn:
+        await dispatch.limits(conn)
+        await dispatch.wake_waiters(conn, enable_eval=True, enable_surge_wakeups=True)
+        assert (
+            await conn.scalar(text("SELECT current_setting('tomato.observed_limit',true)"))
+            == "50ms"
+        )
+        assert await conn.scalar(text("SHOW statement_timeout")) == "2s"
+
+
 @pytest.mark.parametrize("fleet", [(1, 1)], indirect=True)
 @pytest.mark.parametrize("fault", ["pg_sleep(0.25)", "1/0"])
 async def test_savepoint_restores_signal_timeout_and_probe(
@@ -262,7 +298,7 @@ async def test_bounded_sample_and_retry_fields(fleet: Fleet) -> None:
     await fleet.execute(
         "UPDATE dispatch_jobs SET wait_reason=NULL WHERE order_id=:id", id=orders[3]
     )
-    await wake(fleet)
+    await apply_surge_policy(fleet)
     assert await due(fleet) == set(orders[4:12])
     assert await fleet.value(
         """
@@ -301,3 +337,59 @@ async def test_no_signal_skips_the_optional_query(
     monkeypatch.setattr(dispatch, "SURGE_WAKE", text("SELECT 1/0"))
     await wake(fleet)
     assert "Surge wakeup failed" not in caplog.text
+
+
+async def test_ordinary_batch_stays_bounded_after_queue_growth(fleet: Fleet) -> None:
+    orders = [await fleet.ready() for _ in range(3)]
+    await waiting(fleet, orders)
+    async with fleet.db.begin() as conn:
+        # Stale one-row statistics can make a nested loop revisit the locking
+        # subquery for each UPDATE target. Only change stats on a private copy.
+        await conn.execute(
+            text("""
+            CREATE TEMP TABLE dispatch_jobs ON COMMIT DROP AS
+            SELECT * FROM public.dispatch_jobs WHERE order_id=:first
+        """),
+            {"first": orders[0]},
+        )
+        await conn.execute(text("ANALYZE pg_temp.dispatch_jobs"))
+        await conn.execute(
+            text("""
+            INSERT INTO pg_temp.dispatch_jobs
+            SELECT * FROM public.dispatch_jobs WHERE order_id=ANY(:rest) ORDER BY id
+        """),
+            {"rest": orders[1:]},
+        )
+        await dispatch.wake_waiters(conn, enable_eval=True)
+        advanced = await conn.scalars(
+            text("""
+            SELECT order_id FROM pg_temp.dispatch_jobs
+            WHERE run_at<=statement_timestamp() ORDER BY id
+        """)
+        )
+        assert list(advanced) == orders[:2]
+
+
+@pytest.mark.parametrize("fleet", [(21, 1)], indirect=True)
+async def test_signal_batch_stays_bounded_after_queue_growth(fleet: Fleet) -> None:
+    async with fleet.db.begin() as conn:
+        # Give the DELETE the same one-row estimate as a recently idle queue.
+        await conn.execute(
+            text("""
+            CREATE TEMP TABLE dispatch_wakeups ON COMMIT DROP AS
+            SELECT * FROM public.dispatch_wakeups WHERE rider_id=:first
+        """),
+            {"first": fleet.riders[0]},
+        )
+        await conn.execute(text("ANALYZE pg_temp.dispatch_wakeups"))
+        await conn.execute(
+            text("""
+            INSERT INTO pg_temp.dispatch_wakeups
+            SELECT * FROM public.dispatch_wakeups WHERE rider_id=ANY(:rest) ORDER BY rider_id
+        """),
+            {"rest": fleet.riders[1:]},
+        )
+        await conn.execute(text("UPDATE pg_temp.dispatch_wakeups SET due_at=now()"))
+        await dispatch.wake_waiters(conn, enable_eval=True)
+        left = await conn.scalars(text("SELECT rider_id FROM pg_temp.dispatch_wakeups"))
+        assert list(left) == fleet.riders[20:]

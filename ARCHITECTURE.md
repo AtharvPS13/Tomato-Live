@@ -73,7 +73,9 @@ between 3 and 60 km/h over 2 to 30 seconds has a 25% weight. A gap of
 Supply waits retry after 0.5 to 1.5 seconds, 1 to 3 seconds, then 3 to 5
 seconds. A returning rider or released slot schedules one coalesced wakeup.
 Maintenance counts free slots and advances that many distinct nearby jobs,
-up to 20 per batch. It skips locked jobs before applying the limit. Each
+up to 20 per batch. It skips locked jobs before applying the limit. It
+materializes the signal IDs and the ordinary retry job IDs once per pass
+so a PostgreSQL rescan cannot spend the same allowance twice. Each
 match still checks eligibility. Regular GPS pings replace a single current
 fix and do not touch the dispatch queue.
 
