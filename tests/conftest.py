@@ -17,6 +17,7 @@ def auth_settings(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("JWT_SECRET", secrets.token_hex(32))
     monkeypatch.setenv("WEBHOOK_SECRET", secrets.token_hex(32))
     monkeypatch.setenv("ENABLE_EVAL", "false")
+    monkeypatch.setenv("GEMINI_API_KEY", "")
 
 
 @pytest.fixture

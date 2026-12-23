@@ -213,6 +213,66 @@ and travel to the delivery pin. After pickup only the last leg remains.
 `eta_reason` explains a missing estimate, for example `SEARCHING_FOR_RIDER`
 or `STALE_GPS`. Estimates use distance and recent rider speed.
 
+## Order support
+
+Call `POST /api/support/ask` with the customer's bearer token and order ID.
+The supported questions are “Where is my order?” and “Why is it late?”.
+Capitalization, extra spaces and trailing punctuation are optional. The
+trimmed question must contain 1 to 200 characters.
+
+```bash
+curl http://localhost:8080/api/support/ask \
+  -H "Authorization: Bearer $CUSTOMER_TOKEN" -H 'Content-Type: application/json' \
+  -d "{\"order_id\":\"$ORDER_ID\",\"question\":\"Why is it late?\"}"
+```
+
+For example, a rider can lose GPS before the original delivery estimate.
+
+```json
+{
+  "answer": "The rider has picked up your order. The rider's location is out of date, so there is no current ETA. I can't confirm a delay.",
+  "status": "PICKED_UP",
+  "eta_minutes": null,
+  "gps_stale": true,
+  "delay_code": "LOCATION_STALE",
+  "delay_confirmed": null,
+  "at_risk": false
+}
+```
+
+A missing or foreign order returns 403. Invalid credentials return 401,
+unsupported questions and malformed input return 422, and database failures
+return 503. Replies use the same ETA and GPS policy as live tracking.
+
+- A missed original delivery estimate sets `delay_confirmed` to true.
+  False means the target has not been missed. Null means there is insufficient
+  evidence. A later forecast alone can set `at_risk`.
+- While searching, `NO_ELIGIBLE_RIDER` describes the last unsuccessful search.
+  It takes priority over `OFFER_TIMEOUT`, which describes expired offers.
+  After assignment, those attempts are history. `LOCATION_STALE` explains
+  missing visibility and can coexist with an independently confirmed delay.
+- Delivery uses the actual arrival time. Cancellation ends delay assessment.
+  `UNKNOWN` means no specific cause is established. There is no prep deadline
+  or traffic feed.
+
+### Optional Gemini verification
+
+With no key, support uses local tools. To verify the live integration on an
+isolated stack, set `GEMINI_API_KEY` in `.env` and recreate the API with
+`docker compose up -d --wait api`. The default `GEMINI_MODEL` is
+`gemini-3.1-flash-lite`. Live requests may incur charges.
+
+Check the following internal counters before and after asking both questions
+for a known order. Each tool's success count must increase by one with no
+increase in fallbacks. A missing series starts at zero.
+
+```bash
+docker compose exec -T api python -c 'from urllib.request import urlopen
+for line in urlopen("http://localhost:8000/metrics"):
+    if line.startswith((b"support_model_success_total", b"support_fallback_total")):
+        print(line.decode().strip())'
+```
+
 ## Development
 
 Use Python 3.12 and uv for local checks.

@@ -46,5 +46,16 @@ async def test_docs_and_metrics(client: AsyncClient) -> None:
     assert "text/event-stream" in stream["responses"]["200"]["content"]
     location = schema["paths"]["/api/riders/{rider_id}/location"]["post"]
     assert "202" in location["responses"]
+    support = schema["paths"]["/api/support/ask"]["post"]
+    assert support["security"] == [{"HTTPBearer": []}]
+    assert {"200", "401", "403", "422", "503"} <= support["responses"].keys()
+    schemas = schema["components"]["schemas"]
+    assert schemas["Question"]["properties"]["order_id"]["format"] == "uuid"
+    question = schemas["Question"]["properties"]["question"]
+    assert question["maxLength"] == 200
+    assert question["examples"] == ["Where is my order?", "Why is it late?"]
+    assert {"answer", "status", "eta_minutes", "gps_stale", "delay_code", "delay_confirmed"} <= (
+        schemas["Answer"]["properties"].keys()
+    )
     assert "/metrics" not in schema["paths"]
     assert "python_info" in (await client.get("/metrics")).text
