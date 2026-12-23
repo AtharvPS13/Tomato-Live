@@ -2,6 +2,7 @@ name: Backend
 
 on:
   pull_request:
+  workflow_dispatch:
   push:
     branches: [main]
 
@@ -18,9 +19,11 @@ jobs:
           persist-credentials: false
       - name: Configure disposable database
         run: |
-          echo "POSTGRES_PASSWORD=$(openssl rand -hex 24)" >> "$GITHUB_ENV"
-          echo "POSTGRES_ADMIN_PASSWORD=$(openssl rand -hex 24)" >> "$GITHUB_ENV"
-          echo "JWT_SECRET=$(openssl rand -hex 32)" >> "$GITHUB_ENV"
+          {
+            echo "POSTGRES_PASSWORD=$(openssl rand -hex 24)"
+            echo "POSTGRES_ADMIN_PASSWORD=$(openssl rand -hex 24)"
+            echo "JWT_SECRET=$(openssl rand -hex 32)"
+          } >> "$GITHUB_ENV"
       - name: Start services
         run: |
           docker compose --profile test --profile monitoring config --quiet
@@ -32,7 +35,7 @@ jobs:
             ruff format --check .
             ruff check .
             mypy
-            python -m pytest -q
+            python -m pytest -q -p tests.require_integration
           '
       - name: Verify proxy and worker
         run: |
@@ -46,10 +49,47 @@ jobs:
       - name: Track a delivery through Caddy
         run: |
           export ENABLE_EVAL=true
-          export WEBHOOK_SECRET=$(openssl rand -hex 32)
+          WEBHOOK_SECRET=$(openssl rand -hex 32)
+          export WEBHOOK_SECRET
           docker compose up -d --wait --no-deps api worker
           docker compose run --rm --no-deps -e ENABLE_EVAL -e WEBHOOK_SECRET checks \
             python -m tests.tracking_proxy --url http://proxy:8080
+      - if: failure()
+        run: docker compose logs --tail 100
+      - if: always()
+        run: docker compose down -v
+
+  load:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        profile: [paced, saturation]
+    env:
+      ENABLE_EVAL: "true"
+      GEMINI_API_KEY: ""
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Configure a fresh evaluation stack
+        run: |
+          {
+            echo "POSTGRES_PASSWORD=$(openssl rand -hex 24)"
+            echo "POSTGRES_ADMIN_PASSWORD=$(openssl rand -hex 24)"
+            echo "JWT_SECRET=$(openssl rand -hex 32)"
+            echo "WEBHOOK_SECRET=$(openssl rand -hex 32)"
+          } >> "$GITHUB_ENV"
+      - name: Exercise 100 riders and 300 orders
+        run: |
+          docker compose --profile test build checks api
+          docker compose up -d --build --wait
+          flags=()
+          if [[ "${{ matrix.profile }}" == saturation ]]; then flags+=(--burst); fi
+          docker compose run --rm --no-deps -e ENABLE_EVAL -e WEBHOOK_SECRET checks \
+            python -m tests.dispatch_load --url http://proxy:8080 "${flags[@]}"
       - if: failure()
         run: docker compose logs --tail 100
       - if: always()

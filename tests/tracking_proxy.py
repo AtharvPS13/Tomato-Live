@@ -12,6 +12,7 @@ from uuid import UUID
 from httpx import AsyncClient, Response
 
 from tests.fleet import Fleet
+from tests.reservations import audit_reservations
 from tomato.config import Settings
 from tomato.db import create_engine
 
@@ -36,13 +37,24 @@ async def frames(response: Response) -> AsyncIterator[Frame]:
             fields[key] = value
 
 
-async def exercise(team: Fleet, other: str) -> None:
+async def exercise(team: Fleet, other: str, outsider: UUID) -> None:
     client = team.client
     order = await team.create_order()
     url = f"/api/orders/{order}/track"
     headers = team.auth(team.customer)
     rider = team.riders[0]
-    assert (await client.get(url, headers={"Authorization": "Bearer " + other})).status_code == 403
+    foreign = {"Authorization": "Bearer " + other}
+
+    async def check_order(stage: str, payment: str = "PAID") -> None:
+        current = await client.get(f"/api/orders/{order}", headers=headers)
+        assert current.status_code == 200
+        data = current.json()
+        assert data["status"] == stage and data["payment_status"] == payment
+        assert data["id"] == str(order) and data["total"] == 12900
+
+    await check_order("PLACED", "PENDING")
+    assert (await client.get(f"/api/orders/{order}", headers=foreign)).status_code == 403
+    assert (await client.get(url, headers=foreign)).status_code == 403
     assert (await client.get(url, headers=team.auth(rider))).status_code == 403
     async with client.stream("GET", url, headers=headers) as response:
         first = await anext(frames(response))
@@ -52,14 +64,27 @@ async def exercise(team: Fleet, other: str) -> None:
     # Disconnect through payment and dispatch. Replay only the missing milestones.
     await team.pay_and_prepare(order)
     inbox = f"/api/riders/{rider}/offers"
-    async with asyncio.timeout(15):
-        while True:
-            result = await client.get(inbox, headers=team.auth(rider))
-            pending = result.json()["offers"]
-            if pending:
-                break
-            await asyncio.sleep(0.1)
-    assert pending[0]["order_id"] == str(order)
+
+    async def pending_for(expected: UUID) -> dict[str, str]:
+        async with asyncio.timeout(15):
+            while True:
+                result = await client.get(inbox, headers=team.auth(rider))
+                assert result.status_code == 200
+                pending = result.json()["offers"]
+                if pending:
+                    assert len(pending) == 1 and pending[0]["order_id"] == str(expected)
+                    offer: dict[str, str] = pending[0]
+                    return offer
+                await asyncio.sleep(0.1)
+
+    await check_order("READY")
+    owned = await pending_for(order)
+    offer_id = owned["offer_id"]
+    denied = team.auth(outsider)
+    assert (await client.get(inbox, headers=denied)).status_code == 403
+    for actor in (rider, outsider):
+        path = f"/api/riders/{actor}/offers/{offer_id}/accept"
+        assert (await client.post(path, headers=denied)).status_code == 403
     async with client.stream("GET", url, headers=headers | {"Last-Event-ID": "1"}) as response:
         stream = frames(response)
         for i, kind in enumerate(("PAYMENT_SUCCEEDED", "ACCEPTED", "READY", "OFFERED"), 2):
@@ -69,13 +94,20 @@ async def exercise(team: Fleet, other: str) -> None:
         ready = await anext(stream)
         assert ready.name == "snapshot" and ready.data["location"] is None
         assert ready.data["eta_minutes"] is None
-        reply = await client.post(
-            f"{inbox}/{pending[0]['offer_id']}/accept", headers=team.auth(rider)
-        )
-        assert reply.status_code == 200
+        reply = await client.post(f"{inbox}/{offer_id}/accept", headers=team.auth(rider))
+        assert reply.status_code == 200 and reply.json() == owned
         assert (await anext(stream)).data["kind"] == "ASSIGNED"
         assigned = await anext(stream)
         assert assigned.data["assigned"] and assigned.data["location"]
+        for question in ("Where is my order?", "Why is it late?"):
+            body = {"order_id": str(order), "question": question}
+            support = await client.post("/api/support/ask", headers=headers, json=body)
+            assert support.status_code == 200
+            for key in ("status", "eta_minutes", "gps_stale"):
+                assert support.json()[key] == assigned.data[key]
+            assert str(assigned.data["eta_minutes"]) in support.json()["answer"]
+            denial = await client.post("/api/support/ask", headers=foreign, json=body)
+            assert denial.status_code == 403
         # The first 2 km jump must not reach the stream or consume a revision.
         held = await team.ping(rider, lat=18.58, lng=73.86, sequence=1)
         assert held.status_code == 202 and held.json()["revision"] == 1
@@ -94,11 +126,25 @@ async def exercise(team: Fleet, other: str) -> None:
             assert (await anext(stream)).data["kind"] == status
             state = (await anext(stream)).data
             assert state["status"] == status
+            await check_order(status)
             if status == "PICKED_UP":
                 assert state["eta_minutes"] < moved.data["eta_minutes"]
         assert state["location"] is None and state["eta_minutes"] is None
         assert await anext(stream, None) is None
-    print("Verified SSE ownership, replay, assignment, GPS, ETA, delivery and stream closure")
+    assert not state["assigned"] and state["location_received_at"] is None
+    assert state["location_revision"] is None and not state["gps_stale"]
+    assert (await client.get(f"/api/orders/{order}", headers=team.auth(rider))).status_code == 403
+    await audit_reservations(team, completed=1)
+
+    # The same rider must be able to take a second order on the only provisioned slot.
+    another = await team.ready()
+    second = await pending_for(another)
+    again = await client.post(f"{inbox}/{second['offer_id']}/accept", headers=team.auth(rider))
+    assert again.status_code == 200 and again.json() == second
+    for stage in ("PICKED_UP", "DELIVERED"):
+        assert (await team.move(another, rider, stage)).status_code == 200
+    await audit_reservations(team, completed=2)
+    print("Verified paid delivery, ownership, SSE replay, GPS, ETA, support and slot reuse")
 
 
 async def main(url: str) -> None:
@@ -119,6 +165,19 @@ async def main(url: str) -> None:
             )
             response.raise_for_status()
             data = response.json()
+            # Keep this real rider outside the pickup radius throughout the scenario.
+            outside = await client.post(
+                "/api/eval/actors",
+                json={
+                    "customers": 0,
+                    "restaurants": 0,
+                    "riders": 1,
+                    "rider_capacity": 1,
+                    "near": {"lat": 19.0, "lng": 73.86},
+                },
+            )
+            outside.raise_for_status()
+            outsider = outside.json()["riders"][0]
             team = Fleet(
                 client,
                 db,
@@ -127,8 +186,9 @@ async def main(url: str) -> None:
                 [UUID(data["riders"][0]["id"])],
                 {UUID(a["id"]): a["token"] for group in data.values() for a in group},
             )
+            team.tokens[UUID(outsider["id"])] = outsider["token"]
             async with asyncio.timeout(45):
-                await exercise(team, data["customers"][1]["token"])
+                await exercise(team, data["customers"][1]["token"], UUID(outsider["id"]))
     finally:
         await db.dispose()
 

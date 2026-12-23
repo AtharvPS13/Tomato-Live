@@ -1,15 +1,20 @@
 import asyncio
 import os
 import sys
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from dataclasses import replace
 from uuid import UUID, uuid4
 
 import pytest
-from httpx import Response
+from httpx import ASGITransport, AsyncClient, Response
 from sqlalchemy import RowMapping, text
 from sqlalchemy.ext.asyncio import AsyncConnection
 
 from tests.fleet import Fleet
+from tests.reservations import audit_reservations
 from tomato import dispatch
+from tomato.api import create_app
 from tomato.offers import resolve
 from tomato.worker import check_worker
 
@@ -47,10 +52,10 @@ async def test_owner_only_and_two_simultaneous_accepts(fleet: Fleet) -> None:
     order = await fleet.ready()
     first, second = fleet.riders
     assert not await dispatch.match_once(fleet.db, enable_eval=False)
-    await match(fleet)
-    items = await inbox(fleet, first)
-    offer = items[0]["offer_id"]
-    assert items == [{"order_id": str(order), "offer_id": offer}]
+    async with worker_process(fleet):
+        item = await next_offer(fleet, first)
+    offer = item["offer_id"]
+    assert item == {"order_id": str(order), "offer_id": offer}
     assert await inbox(fleet, second) == []
     assert await fleet.value(
         """
@@ -68,8 +73,22 @@ async def test_owner_only_and_two_simultaneous_accepts(fleet: Fleet) -> None:
     assert (await accept(fleet, second, offer)).status_code == 403
     assert (await accept(fleet, first, str(uuid4()))).status_code == 403
     assert (await fleet.move(order, first, "PICKED_UP")).status_code == 403
-    responses = await asyncio.gather(accept(fleet, first, offer), accept(fleet, first, offer))
-    assert all(r.status_code == 200 and r.json() == items[0] for r in responses)
+    app = create_app()
+    async with (
+        app.router.lifespan_context(app),
+        AsyncClient(transport=ASGITransport(app=app), base_url="http://other") as independent,
+        asyncio.TaskGroup() as tasks,
+    ):
+        async with fleet.db.begin() as barrier:
+            await barrier.execute(
+                text("SELECT id FROM orders WHERE id=:o FOR UPDATE"), {"o": order}
+            )
+            left = tasks.create_task(accept(fleet, first, offer))
+            right = tasks.create_task(accept(replace(fleet, client=independent), first, offer))
+            await blocked(fleet, barrier, connections=2)
+    responses = [left.result(), right.result()]
+    await audit_reservations(fleet, completed=0, live=1)
+    assert all(r.status_code == 200 and r.json() == item for r in responses)
     assert await inbox(fleet, first) == []
     assert (
         await fleet.value(
@@ -90,6 +109,7 @@ async def test_owner_only_and_two_simultaneous_accepts(fleet: Fleet) -> None:
     assert (await fleet.move(order, first, "DELIVERED")).status_code == 200
     assert (await accept(fleet, first, offer)).status_code == 409
     assert await fleet.value("SELECT state FROM offers WHERE id=:id", id=offer) == "COMPLETED"
+    await audit_reservations(fleet, completed=1)
 
 
 @pytest.mark.parametrize("fleet", [(1, 1)], indirect=True)
@@ -132,9 +152,10 @@ async def test_last_slot_wait_and_delivery_wakeup(fleet: Fleet) -> None:
 
 async def test_two_riders_wake_distinct_orders_and_skip_locked_jobs(fleet: Fleet) -> None:
     orders = [await fleet.ready() for _ in range(4)]
+    # Only a wakeup should make these jobs due, regardless of wall-clock advances.
     await fleet.execute(
         """
-        UPDATE dispatch_jobs SET run_at=now()+interval '1 minute', wait_reason='NO_SUPPLY'
+        UPDATE dispatch_jobs SET run_at='infinity', wait_reason='NO_SUPPLY'
         WHERE order_id=ANY(:orders)
         """,
         orders=orders,
@@ -147,6 +168,15 @@ async def test_two_riders_wake_distinct_orders_and_skip_locked_jobs(fleet: Fleet
             text("SELECT id FROM dispatch_jobs WHERE order_id=:id FOR UPDATE"), {"id": orders[0]}
         )
         async with fleet.db.begin() as conn:
+            assert (
+                await conn.scalar(
+                    text("""
+                SELECT count(*) FROM dispatch_wakeups JOIN rider_slots USING (rider_id)
+                WHERE due_at<=statement_timestamp()
+            """)
+                )
+                == 2
+            )
             await dispatch.wake_waiters(conn, enable_eval=True)
         assert (
             await fleet.value(
@@ -220,20 +250,6 @@ async def test_expiry_racing_accept_and_old_sweep_after_reassignment(fleet: Flee
     )
 
 
-async def wait_for_blocked_connection(conn: AsyncConnection) -> None:
-    async with asyncio.timeout(15):
-        while True:
-            blocked = await conn.scalar(
-                text("""
-                SELECT EXISTS (SELECT 1 FROM pg_locks
-                    WHERE NOT granted AND pg_backend_pid()=ANY(pg_blocking_pids(pid)))
-            """)
-            )
-            if blocked:
-                return
-            await asyncio.sleep(0.01)
-
-
 async def test_waiting_for_order_lock_does_not_extend_expiry(fleet: Fleet) -> None:
     order = await fleet.ready()
     rider = fleet.riders[0]
@@ -243,7 +259,7 @@ async def test_waiting_for_order_lock_does_not_extend_expiry(fleet: Fleet) -> No
         await conn.execute(text("SELECT id FROM orders WHERE id=:o FOR UPDATE"), {"o": order})
         task = asyncio.create_task(accept(fleet, rider, offer))
         try:
-            await wait_for_blocked_connection(conn)
+            await blocked(fleet, conn, connections=1)
             await conn.execute(
                 text("UPDATE offers SET expires_at=clock_timestamp() WHERE id=:id"), {"id": offer}
             )
@@ -393,25 +409,25 @@ async def test_process_loss_while_claimed_and_restart(fleet: Fleet) -> None:
         await conn.execute(text("SELECT id FROM actors WHERE id=:id FOR UPDATE"), {"id": first})
         worker = await asyncio.create_subprocess_exec(sys.executable, "-m", "tomato.worker")
         try:
-            await wait_for_blocked_connection(conn)
+            await blocked(fleet, conn, connections=1)
         finally:
             worker.kill()
             await worker.wait()
     assert await fleet.value("SELECT count(*) FROM dispatch_jobs WHERE order_id=:o", o=order) == 1
     assert await fleet.value("SELECT count(*) FROM offers WHERE order_id=:o", o=order) == 0
-    worker = await asyncio.create_subprocess_exec(sys.executable, "-m", "tomato.worker")
-    try:
-        async with asyncio.timeout(15):
-            while True:
-                pending = await inbox(fleet, first)
-                if pending:
-                    break
-                await asyncio.sleep(0.05)
-        assert len(pending) == 1 and pending[0]["order_id"] == str(order)
+    async with worker_process(fleet):
+        item = await next_offer(fleet, first)
+        assert item["order_id"] == str(order)
         await check_worker(fleet.db)
-    finally:
-        worker.terminate()
-        await worker.wait()
+    assert (
+        await fleet.value(
+            "SELECT count(*) FROM order_events WHERE order_id=:o AND kind='OFFERED'", o=order
+        )
+        == 1
+    )
+    assert await fleet.value("SELECT count(*) FROM offers WHERE order_id=:o", o=order) == 1
+    assert (await fleet.move(order, fleet.restaurant, "CANCELLED", reason="Closed")).is_success
+    await audit_reservations(fleet, completed=0)
 
 
 async def test_lock_timeout_defers_without_using_failure_budget(fleet: Fleet) -> None:
@@ -485,7 +501,7 @@ async def test_rerank_after_rider_moves(fleet: Fleet) -> None:
                 lock = text("SELECT id FROM actors WHERE id=:r FOR UPDATE NOWAIT")
                 await blocker.execute(lock, {"r": first})
                 tasks.create_task(dispatch.reserve(worker, job))
-                await wait_for_blocked_connection(blocker)
+                await blocked(fleet, blocker, connections=1)
                 # A GPS ping must not wait for the profile lock.
                 async with asyncio.timeout(5):
                     assert (await fleet.ping(first, lat=19.5)).status_code == 200
@@ -494,3 +510,180 @@ async def test_rerank_after_rider_moves(fleet: Fleet) -> None:
             await probe.execute(lock, {"r": first})
     assert await inbox(fleet, first) == []
     assert len(await inbox(fleet, second)) == 1
+
+
+@asynccontextmanager
+async def worker_process(fleet: Fleet) -> AsyncIterator[str]:
+    name = f"dispatch-{uuid4().hex}"
+    worker = await asyncio.create_subprocess_exec(
+        sys.executable, "-m", "tomato.worker", env=os.environ | {"PGAPPNAME": name}
+    )
+    try:
+        async with asyncio.timeout(15):
+            while not await fleet.value(
+                "SELECT EXISTS(SELECT FROM pg_stat_activity WHERE application_name=:n)", n=name
+            ):
+                assert worker.returncode is None
+                await asyncio.sleep(0.02)
+        yield name
+        assert worker.returncode is None
+    finally:
+        if worker.returncode is None:
+            worker.terminate()
+        try:
+            await asyncio.wait_for(worker.wait(), 5)
+        except TimeoutError:
+            worker.kill()
+            await worker.wait()
+
+
+async def blocked(
+    fleet: Fleet, owner: AsyncConnection, *, connections: int, workers: tuple[str, ...] = ()
+) -> None:
+    """A second row waiter can queue behind the first waiter, forming a lock chain."""
+    holder = await owner.scalar(text("SELECT pg_backend_pid()"))
+    async with asyncio.timeout(12):
+        while True:
+            # Read through a separate transaction for a fresh activity snapshot.
+            async with fleet.db.connect() as observer:
+                rows = await observer.execute(
+                    text("""
+                        WITH RECURSIVE chain(pid) AS (
+                            SELECT CAST(:holder AS integer)
+                            UNION
+                            SELECT a.pid FROM pg_stat_activity a JOIN chain c
+                            ON c.pid=ANY(pg_blocking_pids(a.pid))
+                        )
+                        SELECT a.application_name FROM chain c JOIN pg_stat_activity a USING(pid)
+                        WHERE c.pid<>:holder
+                    """),
+                    {"holder": holder},
+                )
+                waiters = [row.application_name for row in rows]
+            if len(waiters) >= connections and set(workers) <= set(waiters):
+                return
+            await asyncio.sleep(0.01)
+
+
+async def next_offer(fleet: Fleet, rider: UUID) -> dict[str, str]:
+    async with asyncio.timeout(15):
+        while True:
+            items = await inbox(fleet, rider)
+            if items:
+                assert len(items) == 1
+                return items[0]
+            await asyncio.sleep(0.05)
+
+
+@pytest.mark.parametrize("fleet", [(1, 1)], indirect=True)
+async def test_workers_race_for_one_slot_and_drain(fleet: Fleet) -> None:
+    rider = fleet.riders[0]
+    async with worker_process(fleet) as one, worker_process(fleet) as two:
+        async with fleet.db.begin() as barrier:
+            await barrier.execute(
+                text("SELECT id FROM actors WHERE id=:r FOR NO KEY UPDATE"), {"r": rider}
+            )
+            orders = {await fleet.ready(), await fleet.ready()}
+            await blocked(fleet, barrier, connections=2, workers=(one, two))
+        item = await next_offer(fleet, rider)
+        first = UUID(item["order_id"])
+        assert first in orders
+        (second,) = orders - {first}
+        async with asyncio.timeout(10):
+            while True:
+                if await fleet.value(
+                    """SELECT wait_reason='NO_SUPPLY' AND supply_waits>0 AND attempts=0
+                   FROM dispatch_jobs WHERE order_id=:o AND failed_at IS NULL""",
+                    o=second,
+                ):
+                    break
+                await asyncio.sleep(0.05)
+        await audit_reservations(fleet, completed=0, live=1)
+        for order in (first, second):
+            if order == second:
+                item = await next_offer(fleet, rider)
+            assert item["order_id"] == str(order)
+            assert (await accept(fleet, rider, item["offer_id"])).json() == item
+            assert (await fleet.move(order, rider, "PICKED_UP")).status_code == 200
+            assert (await fleet.move(order, rider, "DELIVERED")).status_code == 200
+            assert await fleet.value(
+                """SELECT array_agg(kind ORDER BY version) FROM order_events
+                   WHERE order_id=:o AND kind IN ('OFFERED','ASSIGNED','DELIVERED')""",
+                o=order,
+            ) == ["OFFERED", "ASSIGNED", "DELIVERED"]
+    await audit_reservations(fleet, completed=2)
+
+
+@pytest.mark.parametrize("accept_first", [True, False])
+async def test_worker_expiry_overlaps_acceptance(fleet: Fleet, accept_first: bool) -> None:
+    first, second = fleet.riders
+    async with worker_process(fleet) as worker:
+        order = await fleet.ready()
+        item = await next_offer(fleet, first)
+        offer = item["offer_id"]
+        if accept_first:
+            # Keep a successful resolution uncommitted past the deadline. The sweeper
+            # must see the old PENDING row and block before the assignment commits.
+            await fleet.execute(
+                "UPDATE offers SET expires_at=clock_timestamp()+interval '1 second' WHERE id=:i",
+                i=offer,
+            )
+            async with fleet.db.begin() as tx:
+                assert await resolve(tx, UUID(offer), caller=first)
+                await blocked(fleet, tx, connections=1, workers=(worker,))
+            assert (await accept(fleet, first, offer)).json() == item
+            rider = first
+        else:
+            async with asyncio.TaskGroup() as tasks:
+                async with fleet.db.begin() as tx:
+                    await tx.execute(
+                        text("SELECT id FROM orders WHERE id=:o FOR UPDATE"), {"o": order}
+                    )
+                    late = tasks.create_task(accept(fleet, first, offer))
+                    await blocked(fleet, tx, connections=1)
+                    # The sweep must see the deadline on its independent connection.
+                    await fleet.execute(
+                        "UPDATE offers SET expires_at=clock_timestamp() WHERE id=:i", i=offer
+                    )
+                    await blocked(fleet, tx, connections=2, workers=(worker,))
+            assert late.result().status_code == 409
+            new = await next_offer(fleet, second)
+            assert new["order_id"] == str(order)
+            assert (await accept(fleet, second, new["offer_id"])).json() == new
+            assert (await accept(fleet, first, offer)).status_code == 409
+            rider = second
+        assert await fleet.value(
+            """SELECT array_agg(state ORDER BY offered_at) FROM offers WHERE order_id=:o""", o=order
+        ) == (["ASSIGNED"] if accept_first else ["EXPIRED", "ASSIGNED"])
+        assert (
+            await fleet.value(
+                "SELECT count(*) FROM order_events WHERE order_id=:o AND kind='ASSIGNED'", o=order
+            )
+            == 1
+        )
+        await audit_reservations(fleet, completed=0, live=1)
+        for stage in ("PICKED_UP", "DELIVERED"):
+            assert (await fleet.move(order, rider, stage)).status_code == 200
+    await audit_reservations(fleet, completed=1)
+
+
+async def test_history_audit_catches_released_overlap(fleet: Fleet) -> None:
+    order = await fleet.ready()
+    # Two adjacent historical reservations may reuse a slot at the release instant.
+    await fleet.execute(
+        """
+        INSERT INTO offers(order_id,rider_id,slot_no,state,offered_at,released_at)
+        SELECT :o,:r,1,'REVOKED',now()-n*interval '1 second', now()-(n-1)*interval '1 second'
+        FROM generate_series(1,2) n
+        """,
+        o=order,
+        r=fleet.riders[0],
+    )
+    await audit_reservations(fleet, completed=0)
+    await fleet.execute(
+        """UPDATE offers SET released_at=released_at+interval '1 millisecond'
+           WHERE id=(SELECT id FROM offers WHERE order_id=:o ORDER BY offered_at LIMIT 1)""",
+        o=order,
+    )
+    with pytest.raises(AssertionError, match="order_overlaps.*1.*slot_overlaps.*1"):
+        await audit_reservations(fleet, completed=0)

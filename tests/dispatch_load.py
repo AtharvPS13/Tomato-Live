@@ -11,48 +11,15 @@ from httpx import AsyncClient, Limits
 from sqlalchemy import text
 
 from tests.fleet import Fleet
+from tests.reservations import audit_reservations
+from tests.tracking_proxy import frames
 from tomato.config import Settings
 from tomato.db import create_engine
 
 
 async def audit(fleet: Fleet, *, burst: bool) -> None:
+    await audit_reservations(fleet, completed=300)
     async with fleet.db.connect() as conn:
-        result = await conn.execute(
-            text("""
-            WITH history AS (
-                SELECT f.*,r.rider_capacity,
-                    lead(f.offered_at) OVER (PARTITION BY f.order_id ORDER BY f.offered_at)
-                        AS next_offer,
-                    tstzrange(f.offered_at, f.released_at, '[)') AS span
-                FROM offers f JOIN actors r ON r.id=f.rider_id
-                JOIN orders o ON o.id=f.order_id WHERE o.customer_id=:customer
-            )
-            SELECT
-              (SELECT count(*) FROM history a JOIN history b ON a.id<b.id
-                 AND a.order_id=b.order_id AND a.span && b.span) AS order_overlaps,
-              (SELECT count(*) FROM history a JOIN history b ON a.id<b.id
-                 AND a.rider_id=b.rider_id AND a.slot_no=b.slot_no
-                 AND a.span && b.span) AS slot_overlaps,
-              count(*) FILTER (WHERE slot_no>rider_capacity OR slot_no<1) AS bad_slots,
-              count(*) FILTER (WHERE accepted_at>=expires_at) AS late_accepts,
-              count(*) FILTER (WHERE released_at IS NULL) AS live_slots,
-              count(*) FILTER (WHERE state='EXPIRED') AS expired,
-              percentile_cont(0.95) WITHIN GROUP (
-                  ORDER BY extract(epoch FROM next_offer-expires_at)
-              ) FILTER (WHERE state='EXPIRED') AS retry_p95,
-              count(*) FILTER (WHERE state='COMPLETED') AS completed
-            FROM history
-        """),
-            {"customer": fleet.customer},
-        )
-        counts = dict(result.mappings().one())
-        expired = counts.pop("expired")
-        retry_p95 = counts.pop("retry_p95")
-        if expired:
-            assert retry_p95 is not None
-            print(f"{expired} expired offers, p95 expiry to next offer {retry_p95:.3f}s")
-        print(counts, flush=True)
-        assert counts.pop("completed") == 300 and not any(counts.values())
         stats = (
             await conn.execute(
                 text("""
@@ -91,15 +58,48 @@ async def simulate(fleet: Fleet, burst: bool) -> None:
     ready: set[UUID] = set()
     stop = asyncio.Event()
 
+    terminals: set[UUID] = set()
+    resets = early_closes = 0
+
+    async def observe(order: UUID) -> None:
+        nonlocal resets, early_closes
+        version = 0
+        milestone = None
+        headers = fleet.auth(fleet.customer) | {"Last-Event-ID": "0"}
+        async with observers.stream(
+            "GET", f"/api/orders/{order}/track", headers=headers
+        ) as response:
+            async for item in frames(response):
+                if item.name == "reset":
+                    resets += 1
+                    return
+                if item.name == "milestone":
+                    version += 1
+                    assert item.version == str(version) and item.data["version"] == version
+                    milestone = item.data["kind"]
+                else:
+                    assert item.name in ("snapshot", "update")
+                    assert item.data["order_id"] == str(order) and item.data["version"] == version
+                    if item.data["status"] == "DELIVERED":
+                        assert milestone == "DELIVERED"
+                        terminals.add(order)
+        if order not in terminals:
+            early_closes += 1
+
     async def orders(i: int) -> None:
         if burst:
             async with preparation:
-                order = await fleet.ready()
+                order = await fleet.create_order()
                 submitted.add(order)
+                if i % 10 == 0:
+                    group.create_task(observe(order))
+                await fleet.pay_and_prepare(order)
         else:
             # Issue new customer requests on schedule even when the kitchen backs up.
             await asyncio.sleep(max(0, started + i * 0.4 - time.monotonic()))
             order = await customer.create_order()
+            if i % 10 == 0:
+                group.create_task(observe(order))
             submitted.add(order)
             if len(submitted) % 50 == 0:
                 print(f"{time.monotonic() - started:.1f}s: {len(submitted)} created", flush=True)
@@ -200,6 +200,7 @@ async def simulate(fleet: Fleet, burst: bool) -> None:
                     )
                     == 100
                 )
+                await audit_reservations(fleet, completed=0, live=200)
                 print("200 occupied slots, 100 waiting. Releasing 20.", flush=True)
                 batch = batch[:20]
             elif burst and len(delivered) == 20 and len(accepted) < 220:
@@ -217,6 +218,7 @@ async def simulate(fleet: Fleet, burst: bool) -> None:
             trust_env=False,
             timeout=30,
         ) as buyer,
+        AsyncClient(base_url=fleet.client.base_url, trust_env=False, timeout=30) as observers,
         asyncio.timeout(480),
         asyncio.TaskGroup() as group,
     ):
@@ -227,7 +229,9 @@ async def simulate(fleet: Fleet, burst: bool) -> None:
             group.create_task(orders(i))
     assert submitted == ready == delivered == accepted.keys()
     print(f"Drained in {time.monotonic() - started:.1f}s", flush=True)
+    print(f"SSE delivered={len(terminals)}, resets={resets}, early closes={early_closes}")
     await audit(fleet, burst=burst)
+    assert len(terminals) == 30 and resets == early_closes == 0
 
 
 async def main(url: str, burst: bool) -> None:

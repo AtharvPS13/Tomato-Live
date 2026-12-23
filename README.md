@@ -285,12 +285,31 @@ uv run mypy
 uv run python -m pytest -q
 ```
 
-Database tests are opt-in. With the stack running, run the full suite in Docker.
+The local unit run can skip database tests. For the same mandatory PostGIS
+suite as CI, use a disposable database with the regular worker in its default
+evaluation-off mode. The checks container enables integration testing and
+the race tests start their own evaluation workers.
 
 ```bash
-docker compose build checks
-docker compose run --rm --no-deps checks
+export ENABLE_EVAL=false GEMINI_API_KEY=''
+docker compose up -d --build --wait
+docker compose --profile test build checks
+docker compose run --rm --no-deps checks sh -ec '
+  ruff format --check .
+  ruff check .
+  mypy
+  python -m pytest -q -p tests.require_integration
+'
 ```
+
+The pytest plugin fails on a missing `RUN_INTEGRATION=1`, an empty integration
+selection or a skipped integration case, including a skipped fixture.
+`tests/test_ci.py` checks the exit codes in separate pytest processes.
+The support tests stub the Gemini network call and read real orders.
+Dispatch tests wait for PostgreSQL to report blocked connections before
+releasing the contested row. The reservation audit checks intervals from
+offer creation up to, but excluding, release. An open interval still holds
+capacity.
 
 Use `uv sync --locked --group load` to install Locust. No model key or
 payment credentials are needed for startup or tests.
@@ -298,11 +317,13 @@ payment credentials are needed for startup or tests.
 ### Tracking through Caddy
 
 On a disposable stack with the regular checks image built, run the following
-smoke test. It creates a separate test order and checks authorization,
-replay, movement, pickup, delivery and stream closure.
+smoke test. It checks offer ownership, paid order reads, SSE replay,
+movement, keyless support, terminal privacy and delivery. It then delivers
+another order with the same capacity-one rider. Use fresh actors and a
+fresh database for each run.
 
 ```bash
-export ENABLE_EVAL=true
+export ENABLE_EVAL=true GEMINI_API_KEY=''
 export WEBHOOK_SECRET=$(openssl rand -hex 32)
 docker compose up -d --build --wait
 docker compose run --rm --no-deps -e ENABLE_EVAL -e WEBHOOK_SECRET checks \
@@ -311,28 +332,46 @@ docker compose run --rm --no-deps -e ENABLE_EVAL -e WEBHOOK_SECRET checks \
 
 ## Dispatch load test
 
-Use a fresh disposable Compose project with port 8080 free. The test simulates
-100 moving riders and schedules 300 orders over two minutes. New orders use
-a separate client from payment, preparation and delivery. The test records the
+In GitHub Actions, choose **Backend → Run workflow** to run both profiles
+on separate fresh runners. Pull requests and main pushes run the regular
+checks automatically. The load jobs run only on manual dispatch.
+
+For local runs, use a fresh disposable Compose project with port 8080 free.
+The test simulates 100 moving riders and schedules 300 orders over two minutes.
+New orders use a separate client from payment, preparation and delivery. The test records the
 actual creation span, time to drain and p95 time from READY to first offer.
 The paced run fails if that p95 reaches two seconds. The saturation run
 reports the same metric separately because it deliberately holds all slots.
 The simulator reads pending rider IDs to decide who polls. All offer data
 and state changes go through the HTTP API. It checks the full reservation
-history for overlaps, late accepts and unreleased slots. Start with an empty
-actor table. The test leaves its data for inspection.
+history for overlaps, duplicate assignments, invalid slots, late or unpaid
+accepts and unreleased capacity. Every tenth order has an SSE observer.
+All 30 must see sequential milestones and delivery without resets or
+premature disconnects. Start with an empty actor table. The test leaves
+its data for inspection.
 
 ```bash
-export COMPOSE_PROJECT_NAME=tomato-load
-export ENABLE_EVAL=true WEBHOOK_SECRET=$(openssl rand -hex 32)
+export COMPOSE_PROJECT_NAME="tomato-paced-$(date +%s)"
+export ENABLE_EVAL=true GEMINI_API_KEY='' WEBHOOK_SECRET=$(openssl rand -hex 32)
 docker compose up -d --build --wait
-docker compose build checks
+docker compose --profile test build checks
 docker compose run --rm --no-deps -e ENABLE_EVAL -e WEBHOOK_SECRET checks \
   python -m tests.dispatch_load --url http://proxy:8080
 ```
 
-For the saturation test, use a second fresh project with the first stack
-stopped, then append `--burst` to the last command. It holds 200 assignments,
-checks that 100 orders are waiting, releases 20 slots and drains the queue.
+For the saturation test, stop the first stack and use a new project.
+It holds 200 assignments, checks that 100 orders are waiting, releases
+20 slots and drains the queue.
+
+```bash
+docker compose down
+export COMPOSE_PROJECT_NAME="tomato-saturation-$(date +%s)"
+docker compose up -d --build --wait
+docker compose --profile test build checks
+docker compose run --rm --no-deps -e ENABLE_EVAL -e WEBHOOK_SECRET checks \
+  python -m tests.dispatch_load --url http://proxy:8080 --burst
+docker compose down
+```
+
 Use the default disabled evaluation mode for the regular test suite so the
 background worker leaves synthetic orders to the individual tests.
