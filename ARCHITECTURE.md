@@ -150,3 +150,29 @@ delivery target stays unchanged. An ETA change wakes the output on the
 next read, including the three-second fallback when only a companion
 changed. It adds no history entry or SSE cursor. With the switch off the
 queries omit the route join entirely.
+
+## Optional surge-aware retries
+
+`ENABLE_SURGE_WAKEUPS` changes worker maintenance only. When signals are due,
+the worker checks up to 20 riders for free slots and fresh GPS. Each contributes
+up to eight of the oldest unlocked, delayed `NO_SUPPLY` jobs in its evaluation
+scope within 3 km. A bounded look at the first 64 READY orders avoids scanning
+a dense hotspot repeatedly. The partial GiST index on READY pickup points
+supports filling a short sample in a less busy area.
+
+The query deduplicates jobs and counts sampled demand per pickup and scope.
+For each job it considers every reachable waking rider. Local pressure is
+sampled demand divided by their free slots. Older one-second bands win first.
+Within a band, fewer rider alternatives win, then greater pressure, earlier
+READY time and lower job ID. For otherwise equal choices the worker spends
+the allowance of the rider with fewer reachable jobs first, then lower rider
+ID. Each step consumes one allowance and advances one distinct job, up to 20.
+Overlapping samples can yield fewer jobs than slots. The usual retry deadlines
+still apply to jobs outside the sample.
+
+The optional query runs under a 50 ms statement timeout in a savepoint. A
+database error rolls back that pass and retries the original pooled wakeup
+in the same transaction, preserving the probe. A broken database connection
+uses the worker's existing retry path. Both policies change only the job's
+`run_at` and consume signals. Neither one chooses a final rider or changes a
+price, reservation, cooldown or expiry.
