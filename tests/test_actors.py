@@ -195,3 +195,50 @@ async def test_console_admin_login(client: AsyncClient, database: Connection) ->
             text("DELETE FROM actors WHERE id = ANY(:ids)"), {"ids": [admin.id, customer.id]}
         )
         database.commit()
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+async def test_login_budget_precedes_verification(
+    monkeypatch: pytest.MonkeyPatch, enabled: bool
+) -> None:
+    from argon2 import PasswordHasher
+    from argon2.exceptions import VerifyMismatchError
+    from httpx import ASGITransport
+
+    from tomato.api import create_app
+    from tomato.rate_limits import Buckets
+
+    monkeypatch.setenv("ENABLE_RATE_LIMITS", str(enabled))
+    app = create_app()
+    now = 0.0
+    if enabled:
+        assert app.state.login_limits is not None
+        app.state.login_limits = Buckets(10, clock=lambda: now)
+    calls = 0
+
+    def verify(self: PasswordHasher, encoded: str, password: str) -> None:
+        nonlocal calls
+        calls += 1
+        raise VerifyMismatchError
+
+    monkeypatch.setattr(PasswordHasher, "verify", verify)
+    async with (
+        app.router.lifespan_context(app),
+        AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client,
+    ):
+        for i in range(12):
+            reply = await client.post(
+                "/api/auth/login",
+                json={"username": uuid4().hex, "password": "incorrect"},
+                headers={"X-Forwarded-For": f"10.0.0.{i}", "X-Tomato-Client-IP": f"10.0.0.{i}"},
+            )
+            if enabled and i >= 10:
+                assert reply.status_code == 429
+                assert reply.json()["error"]["code"] == "TOO_MANY_REQUESTS"
+                assert reply.headers["Retry-After"] == "6"
+            else:
+                assert reply.status_code == 401
+        assert calls == (10 if enabled else 12)
+        now += 6
+        reply = await client.post("/api/auth/login", json={"username": "bad", "password": "wrong"})
+        assert reply.status_code == 401

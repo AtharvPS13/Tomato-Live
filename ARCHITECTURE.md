@@ -108,3 +108,21 @@ exchange allows two calls in a shared three-second window bounded by token
 expiry. Excess requests and provider failures use the same local tools.
 Internal metrics count successful exchanges by tool, fallbacks by reason
 and observed delay codes without order or customer labels.
+
+## Optional request limits
+
+With `ENABLE_RATE_LIMITS=true`, the API debits a login bucket before the
+account lookup and Argon2 verification. Caddy overwrites X-Tomato-Client-IP
+with its socket peer. Compose disables Uvicorn forwarding and configures
+`LOGIN_PROXY=proxy`. The API checks that name against the TCP peer on each
+login, so a recreated proxy need not keep its old address. Unrecognized
+peers, malformed addresses and failed DNS lookups use the socket address.
+Behind another NAT or gateway, clients sharing an address share a budget.
+
+Support debits a separate customer-ID bucket after verifying ownership and
+question type, before either the local answer or the provider exchange. The
+four provider slots remain independent. Only successful debits refresh the
+idle timer. Each table retains at most 4,096 identities. On access it forgets
+idle entries after one full refill window. At capacity a new identity must
+retry when the oldest entry can expire. The counters use monotonic time, live
+in one API process and reset on restart. Replicas would need shared counters.

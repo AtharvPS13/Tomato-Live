@@ -380,3 +380,65 @@ async def test_provider_waits_without_connections_or_blocking_others(
         URL, headers=fleet.auth(fleet.customer), json={"order_id": str(order), "question": WHERE}
     )
     assert denied.status_code == 401
+
+
+async def test_limit_by_verified_customer_across_tokens_and_orders(
+    fleet: Fleet, stub: Stub, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tomato.rate_limits import Buckets
+
+    monkeypatch.setenv("ENABLE_RATE_LIMITS", "true")
+    app = create_app()
+    now = 0.0
+    assert app.state.support_limits is not None
+    app.state.support_limits = Buckets(5, clock=lambda: now)
+    async with (
+        app.router.lifespan_context(app),
+        AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client,
+    ):
+        team = replace(fleet, client=client)
+        other = (
+            await client.post(
+                "/api/eval/actors",
+                json={
+                    "customers": 1,
+                    "restaurants": 0,
+                    "riders": 0,
+                    "near": {"lat": 18.52, "lng": 73.86},
+                    "rider_capacity": 1,
+                },
+            )
+        ).json()["customers"][0]
+        customer = UUID(other["id"])
+        fleet.tokens[customer] = other["token"]
+        second = replace(team, customer=customer)
+        order = await team.create_order()
+        another = await team.create_order()
+        theirs = await second.create_order()
+        data = {"order_id": str(another), "question": WHERE}
+        try:
+            for _ in range(5):
+                await ask(team, order)
+            secret = os.environ["JWT_SECRET"]
+            claims = jwt.decode(
+                fleet.tokens[fleet.customer], secret, algorithms=["HS256"], audience="tomato-api"
+            )
+            renewed = jwt.encode(claims | {"exp": claims["exp"] + 60}, secret, algorithm="HS256")
+            headers = {"Authorization": "Bearer " + renewed}
+            response = await client.post(URL, headers=headers, json=data)
+            assert response.status_code == 429
+            assert response.headers["Retry-After"] == "6"
+            error = response.json()["error"]
+            assert error["code"] == "TOO_MANY_REQUESTS" and error["request_id"]
+            assert (
+                await client.post(URL, headers=headers, json=data | {"order_id": str(theirs)})
+            ).status_code == 403
+            assert (await client.post(URL, json=data)).status_code == 401
+            assert len(stub.questions) == 5
+            await ask(second, theirs)
+            assert (await team.ping(team.riders[0])).is_success
+            now += 6
+            await ask(team, another)
+            assert len(stub.questions) == 7
+        finally:
+            await fleet.execute("DELETE FROM orders WHERE customer_id=:c", c=customer)

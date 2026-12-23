@@ -12,6 +12,8 @@ class Settings(BaseSettings):
     postgres_user: str = "tomato"
     postgres_password: SecretStr = Field(min_length=1)
     enable_eval: bool = False
+    enable_rate_limits: bool = False
+    login_proxy: str | None = None
     jwt_secret: SecretStr | None = None
     webhook_secret: SecretStr | None = None
     webhook_tolerance_seconds: int = Field(default=300, ge=1, le=3600)

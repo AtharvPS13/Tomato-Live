@@ -13,6 +13,7 @@
 	}
 
 	reverse_proxy api:8000 {
+		header_up X-Tomato-Client-IP {remote_host}
 		transport http {
 			# Retire idle connections before Uvicorn closes them between GPS batches.
 			keepalive 2s

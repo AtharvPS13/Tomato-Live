@@ -6,7 +6,7 @@ from typing import Literal
 
 from argon2 import PasswordHasher
 from argon2.exceptions import VerifyMismatchError
-from fastapi import APIRouter, Response
+from fastapi import APIRouter, Request, Response
 from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel, ConfigDict, Field, SecretStr
 from sqlalchemy import create_engine, text
@@ -16,6 +16,7 @@ from tomato.auth import Actor, Database, Role, SigningKey, issue_token, unauthor
 from tomato.config import Settings
 from tomato.errors import ErrorResponse
 from tomato.evaluation import Point
+from tomato.rate_limits import login_ip
 
 router = APIRouter(tags=["Identity"])
 hasher = PasswordHasher(memory_cost=19456, time_cost=2, parallelism=1)
@@ -34,11 +35,13 @@ class AccessToken(BaseModel):
     token_type: Literal["bearer"] = "bearer"
 
 
-@router.post("/api/auth/login", responses={401: {"model": ErrorResponse}})
+@router.post("/api/auth/login", responses={s: {"model": ErrorResponse} for s in (401, 429)})
 async def login(
-    data: Credentials, db: Database, secret: SigningKey, response: Response
+    data: Credentials, db: Database, secret: SigningKey, response: Response, request: Request
 ) -> AccessToken:
     """Exchange credentials from a console-provisioned account for a one-hour token."""
+    if limits := request.app.state.login_limits:
+        limits.charge(await login_ip(request))
     async with db.connect() as conn:
         row = (
             await conn.execute(
