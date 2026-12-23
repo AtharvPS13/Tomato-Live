@@ -119,7 +119,7 @@ async def changes(
     previous = None
     heartbeat = time.monotonic() + HEARTBEAT_SECONDS
     while time.time() < expires:
-        key = (row["version"], row["revision"], row["stale"])
+        key = (row["version"], row["revision"], row["stale"], row["eta_minutes"])
         if key != previous:
             yield frames(row, cursor, initial=previous is None)
             if row["status"] in TERMINAL:

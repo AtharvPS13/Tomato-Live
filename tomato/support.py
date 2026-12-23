@@ -16,6 +16,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from tomato.auth import CurrentActor, Database, Role, unauthorized
 from tomato.errors import ErrorResponse
 from tomato.orders import Stage
+from tomato.routes import tracking_eta
 from tomato.support_model import QUESTIONS, Gemini, InvalidReply
 
 router = APIRouter(
@@ -162,17 +163,21 @@ def render(row: RowMapping, tool: str, eta_first: bool) -> Answer:
     )
 
 
-READ = text("""
+READ_SQL = """
     SELECT t.status, t.payment_status, t.version, t.placed_at, t.accepted_at, t.ready_at,
            t.picked_up_at, t.delivered_at, t.cancelled_at, t.initial_eta_at,
-           t.rider_id IS NOT NULL AS assigned, t.stale, t.eta_minutes,
+           t.rider_id IS NOT NULL AS assigned, t.stale, {eta},
            statement_timestamp() AS now, j.wait_reason,
            (SELECT count(*) FROM offers f WHERE f.order_id=t.id AND f.state='EXPIRED') AS expired
     FROM order_tracking t JOIN actors a ON a.id=t.customer_id
     LEFT JOIN dispatch_jobs j ON j.order_id=t.id AND j.kind='match' AND j.failed_at IS NULL
+    {route}
     WHERE t.id=:order AND t.customer_id=:customer
       AND a.enabled AND a.role='customer' AND (NOT a.is_eval OR :enable_eval)
-""")
+"""
+READ = text(READ_SQL.format(eta="t.eta_minutes", route=""))
+_route_eta, _route_join = tracking_eta("t", True)
+ROUTE_READ = text(READ_SQL.format(eta=_route_eta, route=_route_join))
 
 
 async def consult(model: Gemini, tool: str, read: Callable[[], Awaitable[RowMapping]]) -> bool:
@@ -208,7 +213,7 @@ async def ask(
             raise unauthorized()
         async with db.connect() as conn:
             result = await conn.execute(
-                READ,
+                ROUTE_READ if request.app.state.enable_route_batching else READ,
                 {
                     "customer": actor.id,
                     "order": data.order_id,

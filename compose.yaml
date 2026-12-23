@@ -48,6 +48,7 @@ services:
       <<: *db
       ENABLE_EVAL: ${ENABLE_EVAL:-false}
       ENABLE_RATE_LIMITS: ${ENABLE_RATE_LIMITS:-false}
+      ENABLE_ROUTE_BATCHING: ${ENABLE_ROUTE_BATCHING:-false}
       LOGIN_PROXY: proxy
       # Keep the actual socket peer for trusted proxy checks.
       FORWARDED_ALLOW_IPS: ""
