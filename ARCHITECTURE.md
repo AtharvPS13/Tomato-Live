@@ -87,3 +87,24 @@ The API pool allows ten database connections, with four concurrent location
 requests. Each worker process uses four connections across matching, expiry,
 maintenance and health probes. Both services need `ENABLE_EVAL=true` to
 dispatch synthetic orders. Normal and evaluation riders are ranked separately.
+
+## Customer support
+
+The API scopes each read to an enabled customer, evaluation policy and
+owned order. One statement reads the tracking view, active match job and
+expired offer count at database time. No support request uses the SSE pool.
+The original estimate at assignment is the delivery target. A forecast
+indicates risk only if it slips even after allowing for minute rounding.
+
+Gemini receives a canonical question. It must select the corresponding
+argument-free tool, `get_order_snapshot` or `explain_delay`. The server
+reads fresh data, returns only status, relative timing and evidence fields
+to the model, then checks authorization and reads again after the final
+response. The model may order the status and ETA sentences. The server
+writes every sentence. No database connection spans a provider wait.
+
+Each process limits support to four concurrent model exchanges. Each
+exchange allows two calls in a shared three-second window bounded by token
+expiry. Excess requests and provider failures use the same local tools.
+Internal metrics count successful exchanges by tool, fallbacks by reason
+and observed delay codes without order or customer labels.

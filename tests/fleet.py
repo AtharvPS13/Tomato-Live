@@ -52,7 +52,7 @@ class Fleet:
         assert response.status_code == 201
         return UUID(response.json()["id"])
 
-    async def pay_and_prepare(self, order: UUID) -> None:
+    async def pay(self, order: UUID) -> None:
         raw = json.dumps(
             {
                 "type": "payment.succeeded",
@@ -70,6 +70,9 @@ class Fleet:
             headers={"X-Signature": f"t={ts},v1={mac.hexdigest()}"},
         )
         assert paid.status_code == 200
+
+    async def pay_and_prepare(self, order: UUID) -> None:
+        await self.pay(order)
         for stage in ("ACCEPTED", "READY"):
             assert (await self.move(order, self.restaurant, stage)).status_code == 200
 
