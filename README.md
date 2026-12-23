@@ -195,6 +195,20 @@ Expired or offline pending offers go back to matching. The worker tries other
 eligible riders before starting another round after a five-second cooldown.
 When all slots are busy, orders stay `READY` and retry with backoff.
 
+### Optional surge-aware retries
+
+Apply migration `0011` when updating the stack. It adds a spatial index on
+READY pickup points. Set `ENABLE_SURGE_WAKEUPS=true` and recreate the worker
+with `docker compose up -d --wait worker`. Set it back to `false` (the default)
+and repeat the command to restore pooled wakeups. The index can stay in place.
+
+When riders come online or release slots, the worker advances delayed jobs
+that can reach that capacity. It prioritizes older orders, limited alternatives
+and local demand. First offers still use the nearest eligible rider. To see
+the difference, run the integration suite's `tests/test_surge.py` against a
+disposable database. It compares two distant pickups with one slot each.
+Use the paced and saturation profiles below to check both settings.
+
 ### Optional two-order route
 
 Set `ENABLE_ROUTE_BATCHING=true` and run `docker compose up -d --wait api`.
