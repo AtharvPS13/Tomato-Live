@@ -45,7 +45,9 @@ async def repeat(name: str, step: Callable[[], Awaitable[float]]) -> None:
         await asyncio.sleep(delay)
 
 
-async def run(engine: AsyncEngine, *, enable_eval: bool = False) -> None:
+async def run(
+    engine: AsyncEngine, *, enable_eval: bool = False, enable_surge_wakeups: bool = False
+) -> None:
     next_check = 0.0
 
     async def match() -> float:
@@ -62,7 +64,9 @@ async def run(engine: AsyncEngine, *, enable_eval: bool = False) -> None:
         async with engine.begin() as conn:
             await dispatch.limits(conn)
             await take_job(conn, "probe")
-            await dispatch.wake_waiters(conn, enable_eval=enable_eval)
+            await dispatch.wake_waiters(
+                conn, enable_eval=enable_eval, enable_surge_wakeups=enable_surge_wakeups
+            )
         if time.monotonic() >= next_check:
             async with engine.begin() as conn:
                 await dispatch.limits(conn)
@@ -105,7 +109,11 @@ async def main(check: bool) -> None:
         if check:
             await check_worker(engine)
         else:
-            await run(engine, enable_eval=settings.enable_eval)
+            await run(
+                engine,
+                enable_eval=settings.enable_eval,
+                enable_surge_wakeups=settings.enable_surge_wakeups,
+            )
     finally:
         await engine.dispose()
 

@@ -12,6 +12,7 @@ class Settings(BaseSettings):
     postgres_user: str = "tomato"
     postgres_password: SecretStr = Field(min_length=1)
     enable_eval: bool = False
+    enable_surge_wakeups: bool = False
     enable_rate_limits: bool = False
     enable_route_batching: bool = False
     login_proxy: str | None = None
