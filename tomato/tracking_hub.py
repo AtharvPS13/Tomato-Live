@@ -15,6 +15,7 @@ from sqlalchemy.exc import TimeoutError as DatabaseTimeout
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from tomato.config import Settings
+from tomato.routes import tracking_eta
 
 logger = logging.getLogger(__name__)
 MAX_REPLAY = 64
@@ -140,6 +141,7 @@ class TrackingHub:
         # branch, since PostgreSQL takes locks on all referenced relations.
         cursor = batch[0].cursor
         events = REPLAY_EVENTS if cursor is not None and cursor >= 0 else "NULL::jsonb"
+        eta, route = tracking_eta("v", self.settings.enable_route_batching)
         async with self.db.connect() as conn:
             await conn.execute(
                 text("""
@@ -151,13 +153,14 @@ class TrackingHub:
                 text(f"""
                     SELECT q.idx, v.id, v.status, v.payment_status, v.version,
                            v.rider_id IS NOT NULL AS assigned, v.lat, v.lng,
-                           v.revision, v.received_at, v.stale, v.eta_minutes,
+                           v.revision, v.received_at, v.stale, {eta},
                            {events} AS events
                     FROM unnest(CAST(:orders AS uuid[]), CAST(:customers AS uuid[]),
                                 CAST(:versions AS bigint[]))
                         WITH ORDINALITY q(oid, customer, since, idx)
                     JOIN order_tracking v ON v.id=q.oid AND v.customer_id=q.customer
                     JOIN actors a ON a.id=q.customer AND a.enabled AND a.role='customer'
+                    {route}
                     WHERE NOT a.is_eval OR :enable_eval
                 """),
                 {

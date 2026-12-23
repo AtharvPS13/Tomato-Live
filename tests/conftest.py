@@ -18,6 +18,7 @@ def auth_settings(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("WEBHOOK_SECRET", secrets.token_hex(32))
     monkeypatch.setenv("ENABLE_EVAL", "false")
     monkeypatch.setenv("ENABLE_RATE_LIMITS", "false")
+    monkeypatch.setenv("ENABLE_ROUTE_BATCHING", "false")
     monkeypatch.setenv("GEMINI_API_KEY", "")
 
 
@@ -70,7 +71,7 @@ async def fleet(client: AsyncClient, request: pytest.FixtureRequest) -> AsyncIte
     finally:
         async with db.begin() as conn:
             await conn.execute(
-                text("DELETE FROM orders WHERE customer_id=:id"), {"id": team.customer}
+                text("DELETE FROM orders WHERE customer_id=ANY(:ids)"), {"ids": list(tokens)}
             )
             await conn.execute(text("DELETE FROM actors WHERE id=ANY(:ids)"), {"ids": list(tokens)})
         await db.dispose()

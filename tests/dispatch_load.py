@@ -50,7 +50,16 @@ async def audit(fleet: Fleet, *, burst: bool) -> None:
             assert stats.p95_seconds < 2, "Dispatch p95 reached the 2 second limit"
 
 
-async def simulate(fleet: Fleet, burst: bool, support_burst: bool) -> None:
+async def simulate(fleet: Fleet, burst: bool, support_burst: bool, mixed: bool) -> None:
+    check_routes = (
+        mixed
+        and "/api/riders/{rider_id}/route"
+        in (await fleet.client.get("/openapi.json")).json()["paths"]
+    )
+    candidates = 0
+    formed: set[tuple[UUID, UUID]] = set()
+    savings: list[float] = []
+    extras: list[float] = []
     started = time.monotonic()
     preparation = asyncio.Semaphore(12)
     submitted: set[UUID] = set()
@@ -103,10 +112,16 @@ async def simulate(fleet: Fleet, burst: bool, support_burst: bool) -> None:
         codes = await asyncio.gather(*(ask() for _ in range(20)))
         print(f"Support burst: 200={codes.count(200)} 429={codes.count(429)}", flush=True)
 
+    async def place(team: Fleet, i: int) -> UUID:
+        if not mixed:
+            return await team.create_order()
+        metres = (2000, 2400, 2100, -2000, -2400, 2200)[i % 6]
+        return await team.create_order(lat=18.52 + metres / 111195, lng=73.86)
+
     async def orders(i: int) -> None:
         if burst:
             async with preparation:
-                order = await fleet.create_order()
+                order = await place(fleet, i)
                 submitted.add(order)
                 if i % 10 == 0:
                     group.create_task(observe(order))
@@ -114,7 +129,7 @@ async def simulate(fleet: Fleet, burst: bool, support_burst: bool) -> None:
         else:
             # Issue new customer requests on schedule even when the kitchen backs up.
             await asyncio.sleep(max(0, started + i * 0.4 - time.monotonic()))
-            order = await customer.create_order()
+            order = await place(customer, i)
             if i % 10 == 0:
                 group.create_task(observe(order))
             submitted.add(order)
@@ -183,6 +198,34 @@ async def simulate(fleet: Fleet, burst: bool, support_burst: bool) -> None:
             assert order not in accepted
             accepted[order] = rider
 
+        if mixed:
+            await inspect_pair(rider)
+
+    async def inspect_pair(rider: UUID) -> None:
+        nonlocal candidates
+        active = {o for o, owner in accepted.items() if owner == rider and o not in delivered}
+        if len(active) != 2:
+            return
+        candidates += 1
+        response = await fleet.client.get(f"/api/riders/{rider}/route", headers=fleet.auth(rider))
+        if not check_routes:
+            assert response.status_code == 404
+            return
+        assert response.status_code == 200
+        plan = response.json()
+        if not plan["stops"]:
+            return
+        first, second = plan["stops"]
+        pair = UUID(first["order_id"]), UUID(second["order_id"])
+        assert set(pair) == active and plan["pickup"]
+        if pair in formed:
+            return
+        formed.add(pair)
+        assert first["added_minutes"] == 0 and 1 <= second["added_minutes"] <= 3
+        assert plan["saved_metres"] >= (plan["saved_metres"] + plan["outbound_metres"]) * 0.1
+        savings.append(plan["saved_metres"])
+        extras.extend([first["added_minutes"], second["added_minutes"]])
+
     async def finish(order: UUID) -> None:
         for stage in ("PICKED_UP", "DELIVERED"):
             assert (await fleet.move(order, accepted[order], stage)).status_code == 200
@@ -249,11 +292,19 @@ async def simulate(fleet: Fleet, burst: bool, support_burst: bool) -> None:
     assert submitted == ready == delivered == accepted.keys()
     print(f"Drained in {time.monotonic() - started:.1f}s", flush=True)
     print(f"SSE delivered={len(terminals)}, resets={resets}, early closes={early_closes}")
+    if mixed:
+        print(
+            f"Two assignments={candidates}, formed={len(formed)}, saved={sum(savings):.1f}m, "
+            f"added minutes/customer mean={sum(extras) / max(1, len(extras)):.3f}, "
+            f"max={max(extras, default=0):.3f}"
+        )
+        if check_routes:
+            assert formed, "Route feature was never exercised"
     await audit(fleet, burst=burst)
     assert len(terminals) == 30 and resets == early_closes == 0
 
 
-async def main(url: str, burst: bool, support_burst: bool) -> None:
+async def main(url: str, burst: bool, support_burst: bool, mixed: bool) -> None:
     settings = Settings()
     if not settings.enable_eval or not settings.webhook_secret:
         raise RuntimeError("Set ENABLE_EVAL=true and WEBHOOK_SECRET on the disposable stack")
@@ -290,7 +341,7 @@ async def main(url: str, burst: bool, support_burst: bool) -> None:
                 tokens,
             )
             assert len(fleet.riders) == 100
-            await simulate(fleet, burst, support_burst)
+            await simulate(fleet, burst, support_burst, mixed)
     finally:
         await db.dispose()
 
@@ -298,6 +349,9 @@ async def main(url: str, burst: bool, support_burst: bool) -> None:
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--url", default="http://127.0.0.1:8080")
+    parser.add_argument(
+        "--mixed", action="store_true", help="Vary drops and inspect two-order routes"
+    )
     profile = parser.add_mutually_exclusive_group()
     profile.add_argument(
         "--support-burst",
@@ -306,4 +360,4 @@ if __name__ == "__main__":
     )
     profile.add_argument("--burst", action="store_true", help="Hold 200 slots and queue 100 orders")
     args = parser.parse_args()
-    asyncio.run(main(args.url, args.burst, args.support_burst))
+    asyncio.run(main(args.url, args.burst, args.support_burst, args.mixed))

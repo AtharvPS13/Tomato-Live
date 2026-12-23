@@ -195,6 +195,30 @@ Expired or offline pending offers go back to matching. The worker tries other
 eligible riders before starting another round after a five-second cooldown.
 When all slots are busy, orders stay `READY` and retry with backoff.
 
+### Optional two-order route
+
+Set `ENABLE_ROUTE_BATCHING=true` and run `docker compose up -d --wait api`.
+Set it back to `false` and recreate the API to restore direct ETAs and
+remove the route endpoint (404 by default).
+
+```bash
+curl -H "Authorization: Bearer $RIDER_TOKEN" \
+  "http://127.0.0.1:8080/api/riders/$RIDER_ID/route"
+```
+
+Only that rider can read the result. Two compatible assignments at one
+restaurant return a common `pickup` pin and two ordered `stops`, each with
+`order_id`, `delivery` and estimated `added_minutes`. The pickup becomes
+null once both orders are picked up. `outbound_metres` and `saved_metres`
+compare the planned path with separate direct trips from the pickup.
+For example, two stops 2 and 2.4 km away in the same direction give
+about 2.4 km outbound and 2 km saved. The second stop adds one minute.
+
+The route is guidance. Continue to pick up and deliver each order separately.
+If either order ends or no pair qualifies, `stops` is empty and each active
+order follows its direct estimate. The order stream and support expose only
+the customer's own ETA. Route changes can refresh it without a new event ID.
+
 ## Live tracking
 
 Only the customer who placed the order can open its event stream. Use an
@@ -384,6 +408,11 @@ To measure support traffic alongside the paced profile, add `--support-burst`
 on a fresh stack with no Gemini key. This sends six bursts of 20 questions
 and prints the 200 and 429 counts. Compare with the API flag off and on.
 Any throttled delivery operation fails the run.
+
+Add `--mixed` for distinct delivery pins along and opposite the same route.
+The simulator queries riders with two assignments and reports formed pairs,
+modeled distance saved and per-customer delay. It checks for a disabled
+endpoint in control runs. Combine it with `--support-burst` to exercise both.
 
 For the saturation test, stop the first stack and use a new project.
 It holds 200 assignments, checks that 100 orders are waiting, releases

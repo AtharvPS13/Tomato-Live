@@ -39,14 +39,14 @@ class Fleet:
             json={"status": status, **extra},
         )
 
-    async def create_order(self) -> UUID:
+    async def create_order(self, *, lat: float = 18.53, lng: float = 73.87) -> UUID:
         response = await self.client.post(
             "/api/orders",
             headers=self.auth(self.customer) | {"Idempotency-Key": uuid4().hex},
             json={
                 "restaurant_id": str(self.restaurant),
                 "total": 12900,
-                "delivery": {"lat": 18.53, "lng": 73.87},
+                "delivery": {"lat": lat, "lng": lng},
             },
         )
         assert response.status_code == 201
