@@ -45,8 +45,13 @@ async def test_only_owner_can_ping_and_invalid_fixes_do_not_refresh(fleet: Fleet
     await fleet.execute("DELETE FROM rider_locations WHERE rider_id=:r", r=rider)
     first = await fleet.ping(rider, lat=-90, lng=180, sequence=0)
     assert first.status_code == 200 and first.json()["revision"] == 1
+    # Allow time to travel from the pole before testing the next valid fix.
+    await fleet.execute(
+        "UPDATE rider_locations SET received_at=now()-interval '7 days' WHERE rider_id=:r",
+        r=rider,
+    )
     second = await fleet.ping(rider, lat=18.51, lng=73.85)
-    assert second.json()["revision"] == 2
+    assert second.status_code == 200 and second.json()["revision"] == 2
     assert (
         await fleet.value(
             """
@@ -63,13 +68,15 @@ async def test_only_owner_can_ping_and_invalid_fixes_do_not_refresh(fleet: Fleet
 
 async def test_concurrent_sequence_never_moves_backwards(fleet: Fleet) -> None:
     rider = fleet.riders[0]
-    calls = await asyncio.gather(*(fleet.ping(rider, lat=i, sequence=i) for i in range(1, 13)))
+    calls = await asyncio.gather(
+        *(fleet.ping(rider, lat=18.52 + i / 100000, sequence=i) for i in range(1, 13))
+    )
     assert calls[-1].status_code == 200
     for seq in (11, 12):
         assert (await fleet.ping(rider, sequence=seq)).status_code == 409
     assert await fleet.value(
         """
-        SELECT device_sequence=12 AND ST_Y(position::geometry)=12
+        SELECT device_sequence=12 AND abs(ST_Y(position::geometry)-18.52012)<1e-8
             AND received_at=CAST(:ts AS timestamptz) FROM rider_locations WHERE rider_id=:r
     """,
         r=rider,
@@ -81,7 +88,7 @@ async def test_nearest_uses_pickup_freshness_and_stable_ties(fleet: Fleet) -> No
     order = await fleet.ready()
     first, second = fleet.riders
     assert await nearest(fleet, order) == Candidate(first, 1)
-    assert (await fleet.ping(first, lat=18.53, lng=73.87)).status_code == 200
+    assert (await fleet.ping(first, lat=18.5205, lng=73.86)).status_code == 200
     assert await nearest(fleet, order) == Candidate(second, 1)
     await fleet.execute(
         """
@@ -101,6 +108,10 @@ async def test_nearest_uses_pickup_freshness_and_stable_ties(fleet: Fleet) -> No
 async def test_spherical_radius_boundary(fleet: Fleet) -> None:
     order = await fleet.ready()
     rider = fleet.riders[0]
+    await fleet.execute(
+        "UPDATE rider_locations SET received_at=now()-interval '2 minutes' WHERE rider_id=:r",
+        r=rider,
+    )
     for metres in (2999.99, 3000.01):
         delta = math.degrees(metres / 6371008.771415)
         assert (await fleet.ping(rider, lat=18.52 + delta)).status_code == 200
@@ -111,7 +122,7 @@ async def test_spherical_radius_boundary(fleet: Fleet) -> None:
 async def test_exclude_full_riders_before_taking_nearest(fleet: Fleet) -> None:
     order = await fleet.ready()
     last = fleet.riders[-1]
-    assert (await fleet.ping(last, lat=18.53)).status_code == 200
+    assert (await fleet.ping(last, lat=18.5205)).status_code == 200
     for rider in fleet.riders[:-1]:
         await fleet.execute(
             """
@@ -140,3 +151,42 @@ async def test_gps_write_checks_account_in_database(
     await fleet.execute("UPDATE actors SET enabled=false WHERE id=:r", r=rider)
     assert (await fleet.ping(rider)).status_code == 401
     assert await fleet.value("SELECT revision FROM rider_locations WHERE rider_id=:r", r=rider) == 1
+
+
+@pytest.mark.parametrize("fleet", [(1, 1)], indirect=True)
+async def test_unconfirmed_jumps_never_restore_dispatch_eligibility(fleet: Fleet) -> None:
+    rider = fleet.riders[0]
+    order = await fleet.ready()
+    await fleet.execute(
+        "UPDATE rider_locations SET received_at=now()-interval '61 seconds' WHERE rider_id=:r",
+        r=rider,
+    )
+    assert (await fleet.ping(rider, lat=19.0)).status_code == 202
+    await fleet.execute(
+        "UPDATE rider_locations SET pending_at=now()-interval '16 seconds' WHERE rider_id=:r",
+        r=rider,
+    )
+    # An expired candidate cannot be confirmed, even at identical coordinates.
+    assert (await fleet.ping(rider, lat=19.0)).status_code == 202
+    await fleet.execute(
+        "UPDATE rider_locations SET pending_at=now()-interval '5 seconds' WHERE rider_id=:r",
+        r=rider,
+    )
+    assert (await fleet.ping(rider, lat=19.5)).status_code == 202
+    assert await fleet.value(
+        """
+        SELECT revision=1 AND ST_Y(position::geometry)=18.52
+            AND ST_Y(pending_position::geometry)=19.5
+            AND received_at < now()-interval '60 seconds'
+        FROM rider_locations WHERE rider_id=:r
+        """,
+        r=rider,
+    )
+    assert await nearest(fleet, order) is None
+    assert (await fleet.ping(rider, lat=18.5201)).status_code == 200
+    assert await nearest(fleet, order) == Candidate(rider, 1)
+    assert await fleet.value(
+        "SELECT revision=2 AND pending_at IS NULL FROM rider_locations WHERE rider_id=:r", r=rider
+    )
+    assert (await fleet.ping(rider, lat=19.5)).status_code == 202
+    assert await nearest(fleet, order) == Candidate(rider, 1)

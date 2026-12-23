@@ -60,7 +60,7 @@ def unauthorized() -> HTTPException:
     )
 
 
-def decode_token(token: str, secret: SecretStr) -> Actor:
+def decode_token(token: str, secret: SecretStr) -> tuple[Actor, int]:
     try:
         claims = jwt.decode(
             token,
@@ -70,7 +70,8 @@ def decode_token(token: str, secret: SecretStr) -> Actor:
             audience=AUDIENCE,
             options={"require": ["exp", "iat", "sub", "role", "iss", "aud"]},
         )
-        return Actor.model_validate({"id": claims["sub"], "role": claims["role"]})
+        actor = Actor.model_validate({"id": claims["sub"], "role": claims["role"]})
+        return actor, int(claims["exp"])
     except (jwt.InvalidTokenError, ValueError, TypeError, OverflowError) as exc:
         raise unauthorized() from exc
 
@@ -102,12 +103,14 @@ async def find_actor(db: AsyncEngine, actor_id: UUID, enable_eval: bool) -> Acto
 
 
 async def token_claims(
+    request: Request,
     secret: SigningKey,
     credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)],
 ) -> Actor:
     if credentials is None:
         raise unauthorized()
-    return decode_token(credentials.credentials, secret)
+    actor, request.state.token_expiry = decode_token(credentials.credentials, secret)
+    return actor
 
 
 # The caller must also check active account and evaluation scope in the database.

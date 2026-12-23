@@ -162,7 +162,7 @@ async def test_two_riders_wake_distinct_orders_and_skip_locked_jobs(fleet: Fleet
 
 async def test_untried_rider_has_priority_even_after_cooldown(fleet: Fleet) -> None:
     first, second = fleet.riders
-    assert (await fleet.ping(second, lat=18.53)).status_code == 200
+    assert (await fleet.ping(second, lat=18.5205)).status_code == 200
     order = await fleet.ready()
     await match(fleet)
     old = (await inbox(fleet, first))[0]["offer_id"]
@@ -436,7 +436,7 @@ async def test_lock_timeout_defers_without_using_failure_budget(fleet: Fleet) ->
 async def test_evaluation_order_skips_closer_real_rider(fleet: Fleet) -> None:
     order = await fleet.ready()
     for rider in fleet.riders:
-        assert (await fleet.ping(rider, lat=18.53)).status_code == 200
+        assert (await fleet.ping(rider, lat=18.5205)).status_code == 200
     real = uuid4()
     try:
         await fleet.execute(
@@ -462,6 +462,12 @@ async def test_evaluation_order_skips_closer_real_rider(fleet: Fleet) -> None:
 async def test_rerank_after_rider_moves(fleet: Fleet) -> None:
     order = await fleet.ready()
     first, second = fleet.riders
+    # Hold an out-of-range jump until a second ping confirms it during the lock wait.
+    assert (await fleet.ping(first, lat=19.5)).status_code == 202
+    await fleet.execute(
+        "UPDATE rider_locations SET pending_at=now()-interval '5 seconds' WHERE rider_id=:r",
+        r=first,
+    )
     async with fleet.db.begin() as worker:
         await worker.execute(text("SET LOCAL lock_timeout='8s'"))
         job = (

@@ -42,5 +42,9 @@ async def test_docs_and_metrics(client: AsyncClient) -> None:
     schema = (await client.get("/openapi.json")).json()
     assert schema["info"]["title"] == "Tomato Live"
     assert "/health/ready" in schema["paths"]
+    stream = schema["paths"]["/api/orders/{order_id}/track"]["get"]
+    assert "text/event-stream" in stream["responses"]["200"]["content"]
+    location = schema["paths"]["/api/riders/{rider_id}/location"]["post"]
+    assert "202" in location["responses"]
     assert "/metrics" not in schema["paths"]
     assert "python_info" in (await client.get("/metrics")).text
