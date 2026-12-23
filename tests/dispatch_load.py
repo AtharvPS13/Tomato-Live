@@ -27,6 +27,7 @@ async def audit(fleet: Fleet, *, burst: bool) -> None:
                 extract(epoch FROM max(placed_at)-min(placed_at)) AS creation_span,
                 extract(epoch FROM max(ready_at)-min(placed_at)) AS ready_span,
                 percentile_cont(0.95) WITHIN GROUP (ORDER BY latency) AS p95_seconds,
+                percentile_cont(0.99) WITHIN GROUP (ORDER BY latency) AS p99_seconds,
                 max(latency) AS longest_wait
             FROM (
                 SELECT o.id, o.placed_at, o.ready_at,
@@ -43,13 +44,13 @@ async def audit(fleet: Fleet, *, burst: bool) -> None:
         print(f"Creation span {stats.creation_span:.2f}s, all READY in {stats.ready_span:.2f}s")
         print(
             f"Delivered {stats.delivered}, p95 READY to first offer {stats.p95_seconds:.3f}s, "
-            f"max {stats.longest_wait:.3f}s"
+            f"p99 {stats.p99_seconds:.3f}s, max {stats.longest_wait:.3f}s"
         )
         if not burst:
             assert stats.p95_seconds < 2, "Dispatch p95 reached the 2 second limit"
 
 
-async def simulate(fleet: Fleet, burst: bool) -> None:
+async def simulate(fleet: Fleet, burst: bool, support_burst: bool) -> None:
     started = time.monotonic()
     preparation = asyncio.Semaphore(12)
     submitted: set[UUID] = set()
@@ -86,6 +87,22 @@ async def simulate(fleet: Fleet, burst: bool) -> None:
         if order not in terminals:
             early_closes += 1
 
+    async def flood(order: UUID) -> None:
+        async def ask() -> int:
+            response = await observers.post(
+                "/api/support/ask",
+                headers=fleet.auth(fleet.customer),
+                json={"order_id": str(order), "question": "Where is my order?"},
+            )
+            assert response.status_code in (200, 429)
+            if response.status_code == 429:
+                assert int(response.headers["Retry-After"]) > 0
+                assert response.json()["error"]["code"] == "TOO_MANY_REQUESTS"
+            return response.status_code
+
+        codes = await asyncio.gather(*(ask() for _ in range(20)))
+        print(f"Support burst: 200={codes.count(200)} 429={codes.count(429)}", flush=True)
+
     async def orders(i: int) -> None:
         if burst:
             async with preparation:
@@ -101,6 +118,8 @@ async def simulate(fleet: Fleet, burst: bool) -> None:
             if i % 10 == 0:
                 group.create_task(observe(order))
             submitted.add(order)
+            if support_burst and i % 50 == 25:
+                group.create_task(flood(order))
             if len(submitted) % 50 == 0:
                 print(f"{time.monotonic() - started:.1f}s: {len(submitted)} created", flush=True)
             async with preparation:
@@ -234,7 +253,7 @@ async def simulate(fleet: Fleet, burst: bool) -> None:
     assert len(terminals) == 30 and resets == early_closes == 0
 
 
-async def main(url: str, burst: bool) -> None:
+async def main(url: str, burst: bool, support_burst: bool) -> None:
     settings = Settings()
     if not settings.enable_eval or not settings.webhook_secret:
         raise RuntimeError("Set ENABLE_EVAL=true and WEBHOOK_SECRET on the disposable stack")
@@ -271,7 +290,7 @@ async def main(url: str, burst: bool) -> None:
                 tokens,
             )
             assert len(fleet.riders) == 100
-            await simulate(fleet, burst)
+            await simulate(fleet, burst, support_burst)
     finally:
         await db.dispose()
 
@@ -279,6 +298,12 @@ async def main(url: str, burst: bool) -> None:
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--url", default="http://127.0.0.1:8080")
-    parser.add_argument("--burst", action="store_true", help="Hold 200 slots and queue 100 orders")
+    profile = parser.add_mutually_exclusive_group()
+    profile.add_argument(
+        "--support-burst",
+        action="store_true",
+        help="Ask 20 questions every 20 seconds during paced delivery",
+    )
+    profile.add_argument("--burst", action="store_true", help="Hold 200 slots and queue 100 orders")
     args = parser.parse_args()
-    asyncio.run(main(args.url, args.burst))
+    asyncio.run(main(args.url, args.burst, args.support_burst))

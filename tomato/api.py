@@ -12,6 +12,7 @@ from tomato import accounts, auth, evaluation, offers, orders, payments, riders,
 from tomato.config import Settings
 from tomato.db import check_database, create_engine
 from tomato.errors import ErrorResponse, install_handlers
+from tomato.rate_limits import Buckets
 from tomato.support_model import Gemini
 from tomato.tracking_hub import TrackingHub
 
@@ -45,6 +46,9 @@ def create_app() -> FastAPI:
     app = FastAPI(title="Tomato Live", version="0.1.0", lifespan=lifespan, redoc_url=None)
 
     app.state.gps_writes = asyncio.Semaphore(4)
+    app.state.login_proxy = settings.login_proxy
+    app.state.login_limits = Buckets(10) if settings.enable_rate_limits else None
+    app.state.support_limits = Buckets(5) if settings.enable_rate_limits else None
     app.state.support_model = None
     app.state.support_slots = asyncio.Semaphore(4)
     app.state.engine = engine

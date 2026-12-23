@@ -47,6 +47,10 @@ services:
     environment:
       <<: *db
       ENABLE_EVAL: ${ENABLE_EVAL:-false}
+      ENABLE_RATE_LIMITS: ${ENABLE_RATE_LIMITS:-false}
+      LOGIN_PROXY: proxy
+      # Keep the actual socket peer for trusted proxy checks.
+      FORWARDED_ALLOW_IPS: ""
       JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET in .env}
       WEBHOOK_SECRET: ${WEBHOOK_SECRET:-}
       WEBHOOK_TOLERANCE_SECONDS: ${WEBHOOK_TOLERANCE_SECONDS:-300}

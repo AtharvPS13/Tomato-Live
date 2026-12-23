@@ -60,6 +60,27 @@ Errors include `error.code`, `error.message` and `error.request_id`. Missing or
 invalid credentials return 401, denied access returns 403 and invalid input
 returns 422.
 
+### Optional request limits
+
+Set `ENABLE_RATE_LIMITS=true` and recreate the API with
+`docker compose up -d --wait api`. Set it back to `false` (the default)
+and repeat the command to disable limits. On a fresh local stack, try
+eleven attempts from one address in less than six seconds.
+
+```bash
+for i in {1..11}; do
+  curl -si http://127.0.0.1:8080/api/auth/login -H 'Content-Type: application/json' \
+    -d '{"username":"absent","password":"incorrect"}'
+done
+```
+
+The first ten invalid logins return 401. The next returns 429 with
+`error.code=TOO_MANY_REQUESTS` and a positive `Retry-After` in whole seconds.
+Login allows ten requests per IP and support allows five per customer across
+orders and tokens. Each earns one request every six seconds. Restarting the
+single API process clears both budgets. Keep Caddy as the direct ingress.
+Other endpoints, including GPS, payments and evaluation, have no such limit.
+
 ## Evaluation actors
 
 Only enable this on an isolated test database. Set `ENABLE_EVAL=true` in
@@ -358,6 +379,11 @@ docker compose --profile test build checks
 docker compose run --rm --no-deps -e ENABLE_EVAL -e WEBHOOK_SECRET checks \
   python -m tests.dispatch_load --url http://proxy:8080
 ```
+
+To measure support traffic alongside the paced profile, add `--support-burst`
+on a fresh stack with no Gemini key. This sends six bursts of 20 questions
+and prints the 200 and 429 counts. Compare with the API flag off and on.
+Any throttled delivery operation fails the run.
 
 For the saturation test, stop the first stack and use a new project.
 It holds 200 assignments, checks that 100 orders are waiting, releases

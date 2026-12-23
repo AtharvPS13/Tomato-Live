@@ -21,7 +21,7 @@ from tomato.support_model import QUESTIONS, Gemini, InvalidReply
 router = APIRouter(
     prefix="/api/support",
     tags=["Support"],
-    responses={status: {"model": ErrorResponse} for status in (401, 403, 503)},
+    responses={status: {"model": ErrorResponse} for status in (401, 403, 429, 503)},
 )
 MODEL_SECONDS = 3.0
 FALLBACK = Counter("support_fallback", "Local support answers by fallback reason", ["reason"])
@@ -227,6 +227,8 @@ async def ask(
     tool = next((k for k, q in QUESTIONS.items() if q[:-1].casefold() == normalized), None)
     if not tool:
         raise HTTPException(422, "Ask about order location or delay")
+    if limits := request.app.state.support_limits:
+        limits.charge(str(actor.id))
     model: Gemini | None = request.app.state.support_model
     slots: asyncio.Semaphore = request.app.state.support_slots
     eta_first = False
