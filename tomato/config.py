@@ -13,6 +13,7 @@ class Settings(BaseSettings):
     postgres_password: SecretStr = Field(min_length=1)
     enable_eval: bool = False
     enable_rate_limits: bool = False
+    enable_route_batching: bool = False
     login_proxy: str | None = None
     jwt_secret: SecretStr | None = None
     webhook_secret: SecretStr | None = None

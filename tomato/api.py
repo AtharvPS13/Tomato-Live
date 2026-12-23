@@ -8,7 +8,18 @@ from fastapi import FastAPI, HTTPException, Response
 from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 from sqlalchemy.exc import SQLAlchemyError
 
-from tomato import accounts, auth, evaluation, offers, orders, payments, riders, support, tracking
+from tomato import (
+    accounts,
+    auth,
+    evaluation,
+    offers,
+    orders,
+    payments,
+    riders,
+    routes,
+    support,
+    tracking,
+)
 from tomato.config import Settings
 from tomato.db import check_database, create_engine
 from tomato.errors import ErrorResponse, install_handlers
@@ -55,6 +66,7 @@ def create_app() -> FastAPI:
     app.state.tracking = TrackingHub(tracking_db, settings)
     app.state.jwt_secret = secret
     app.state.enable_eval = settings.enable_eval
+    app.state.enable_route_batching = settings.enable_route_batching
     app.state.webhook_secret = settings.webhook_secret
     app.state.webhook_tolerance_seconds = settings.webhook_tolerance_seconds
     install_handlers(app)
@@ -69,6 +81,8 @@ def create_app() -> FastAPI:
         support.router,
     ):
         app.include_router(router, responses={422: {"model": ErrorResponse}})
+    if settings.enable_route_batching:
+        app.include_router(routes.router, responses={422: {"model": ErrorResponse}})
     if settings.enable_eval:
         app.include_router(evaluation.router, responses={422: {"model": ErrorResponse}})
 

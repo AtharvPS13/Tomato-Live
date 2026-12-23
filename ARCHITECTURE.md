@@ -126,3 +126,27 @@ idle timer. Each table retains at most 4,096 identities. On access it forgets
 idle entries after one full refill window. At capacity a new identity must
 retry when the oldest entry can expire. The counters use monotonic time, live
 in one API process and reset on restart. Replicas would need shared counters.
+
+## Optional two-drop routes
+
+`ENABLE_ROUTE_BATCHING` enables a read-only lateral join on the API. The
+rider view, tracking batch and support query use the same route calculation.
+A third active assignment disqualifies the pair. Offers still awaiting a
+decision do not count. Both acceptances must precede either pickup, and
+both restaurant IDs and pickup points must agree.
+
+The planner compares the two outbound paths using three spherical PostGIS
+distances. It requires at least 10% savings against separate outbound trips
+and at most three extra minutes per customer, including a minute at the
+first stop. It ranks feasible paths by metres, maximum delay and first order
+ID. Planning uses the fixed 1.25 factor and 20 km/h. A moving GPS fix can
+change the forecast without reversing the stops.
+
+Until both pickups, the forecast includes the approach and one two-minute
+handoff. Then it starts at the current rider fix. A second drop includes
+the first drop and its service minute. Live speed and GPS freshness still
+apply. Tracking and support select only the customer's own ETA. The stored
+delivery target stays unchanged. An ETA change wakes the output on the
+next read, including the three-second fallback when only a companion
+changed. It adds no history entry or SSE cursor. With the switch off the
+queries omit the route join entirely.
