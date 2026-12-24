@@ -19,8 +19,25 @@ scratch=$(mktemp -d)
 GNUPGHOME="$scratch/keys"
 PGSSLROOTCERT="$scratch/db.crt"
 mkdir "$GNUPGHOME"
+resources() {
+    echo "$1"
+    for unit in release db; do
+        echo "$unit RX/TX bytes"
+        docker compose exec -T "$unit" awk '/eth0:/ {print $2,$10}' /proc/net/dev
+    done
+    docker compose exec -T db psql -XAt -U postgres -d tomato \
+        -c "SELECT pg_database_size(current_database()),count(*) FROM pg_stat_activity WHERE usename='tomato'"
+    if [[ "${LIMIT_MODE:-strict}" == strict ]]; then
+        docker compose exec -T release cat /sys/fs/cgroup/{cpu.stat,memory.peak,memory.events}
+    fi
+    docker inspect --format 'restarts={{.RestartCount}} OOM={{.State.OOMKilled}}' \
+        "$(docker compose ps -q release)"
+}
 cleanup() {
-    if (( $? != 0 )); then docker compose logs --tail 20 release; fi
+    if (( $? != 0 )); then
+        docker compose ps -a
+        docker compose logs --tail 80 release | grep -E 'exited code=|listener|Worker started|Tracking batch' || true
+    fi
     docker compose down --timeout 15 -v
     gpgconf --kill gpg-agent
     rm -rf -- "$scratch"
@@ -54,6 +71,44 @@ test ! -e "$scratch/insecure.gpg"
 python -m deploy.migrate --confirm "$target" --backup "$scratch/before.gpg"
 python -m deploy.migrate --confirm "$target" --backup "$scratch/second.gpg"
 alembic current
+# Fail on a real certificate mismatch for the sync owner client, raw listeners and API.
+if [[ "${1:-smoke}" == smoke ]]; then
+    openssl req -new -x509 -nodes -days 1 -newkey rsa:2048 -keyout "$scratch/untrusted.key" \
+        -out "$scratch/untrusted.crt" -subj /CN=untrusted 2>/dev/null
+    if PGSSLROOTCERT="$scratch/untrusted.crt" python -m deploy.migrate --confirm "$target" \
+        --backup "$scratch/untrusted.gpg" 2>"$scratch/untrusted.log"; then exit 1; fi
+    grep -qi "certificate verify failed" "$scratch/untrusted.log"
+    test ! -e "$scratch/untrusted.gpg"
+    PGHOSTADDR=127.0.0.1 POSTGRES_HOST=wrong.invalid POSTGRES_USER=tomato \
+        POSTGRES_PASSWORD="$APP_PASSWORD" python - <<'PYCODE'
+import asyncio
+import psycopg
+from sqlalchemy.exc import OperationalError
+from tomato.config import Settings
+from tomato.db import check_database, create_engine
+
+async def mismatch():
+    s = Settings()
+    engine = create_engine(s)
+    try:
+        await check_database(engine)
+    except OperationalError as exc:
+        assert "does not match host name" in str(exc)
+    else:
+        raise AssertionError("SQLAlchemy accepted wrong host")
+    finally:
+        await engine.dispose()
+    try:
+        await psycopg.AsyncConnection.connect(host=s.postgres_host, port=s.postgres_port,
+            dbname=s.postgres_db, user=s.postgres_user, password=s.postgres_password.get_secret_value())
+    except psycopg.OperationalError as exc:
+        assert "does not match host name" in str(exc)
+    else:
+        raise AssertionError("Listener accepted wrong host")
+asyncio.run(mismatch())
+print("PASS wrong hostname and untrusted migration CA")
+PYCODE
+fi
 docker compose up --no-build -d release
 export API_BASE
 API_BASE="http://$(docker compose port release 10000)"
@@ -70,6 +125,15 @@ docker compose exec -T release sh -ec '
         test "$1" = diagnostics
     fi
 ' sh "${LIMIT_MODE:-strict}"
+test "$(docker compose ps --services | sort | xargs)" = "db release"
+docker compose exec -T release python - <<'PYCODE'
+from pathlib import Path
+children = [p.with_name("cmdline").read_bytes().split(b"\0")
+            for p in Path("/proc").glob("[0-9]*/stat") if p.read_text().split()[3] == "1"]
+assert len(children) == 3
+for arg in (b"tomato.worker", b"tomato.api:create_app", b"caddy"):
+    assert sum(arg in args for args in children) == 1
+PYCODE
 docker compose exec -T release python -m tomato.worker --check
 # Issue a private read-only login only on this disposable database.
 export AUDIT_PASSWORD
@@ -85,6 +149,8 @@ SQL
 owner_password=$POSTGRES_PASSWORD
 export POSTGRES_USER=audit_test POSTGRES_PASSWORD="$AUDIT_PASSWORD"
 
+echo "idle=${ENABLE_IDLE_WAKEUPS:-false} rate=${ENABLE_RATE_LIMITS:-false} route=${ENABLE_ROUTE_BATCHING:-false} surge=${ENABLE_SURGE_WAKEUPS:-false}"
+resources before
 case "${1:-smoke}" in
     smoke)
         python -m tests.tracking_proxy --url "$API_BASE"
@@ -130,3 +196,6 @@ SQL
     load) shift; python -m tests.dispatch_load --url "$API_BASE" "$@" ;;
     *) echo "Unknown profile" >&2; exit 1 ;;
 esac
+resources after
+docker compose stop release
+test "$(docker inspect --format '{{.State.ExitCode}}' "$(docker compose ps -aq release)")" = 0

@@ -14,5 +14,6 @@ COPY --from=caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031f
 COPY --chmod=0444 deploy/render/Caddyfile deploy/render/launch.py ./
 COPY --chmod=u=rwX,go=rX tomato tomato
 ENV PATH="/app/.venv/bin:$PATH" PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
-USER 10001:10001
+# Render mounts runtime secret files for group 1000.
+USER 10001:1000
 ENTRYPOINT ["python", "/app/launch.py"]

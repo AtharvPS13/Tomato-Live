@@ -1,5 +1,7 @@
 *
 !tomato/
+tomato/*
+!tomato/*.py
 !migrations/
 !tests/
 !pyproject.toml
