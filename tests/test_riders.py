@@ -226,26 +226,31 @@ async def test_mixed_gps_batch_preserves_each_outcome(fleet: Fleet) -> None:
 
 
 async def test_cancelled_waiter_does_not_cancel_shared_commit(fleet: Fleet) -> None:
+    from tomato.commands import CommandPool
+    from tomato.config import Settings
     from tomato.riders import LocationWriter, Ping
 
-    writer = LocationWriter(fleet.db, True)
-    first, second = fleet.riders
-    data = Ping(lat=18.52, lng=73.86, sequence=10)
-    left = asyncio.create_task(writer.write(first, data))
-    right = asyncio.create_task(writer.write(second, data))
-    await asyncio.sleep(0)
-    assert len(writer.active) == 1
-    left.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await left
-    row = await right
-    assert row is not None and row["id"] == second and row["revision"] == 2
-    await writer.drain()
-    assert not writer.active and not writer.pending
-    assert (
-        await fleet.value(
-            "SELECT count(*) FROM rider_locations WHERE rider_id=ANY(:ids) AND device_sequence=10",
-            ids=fleet.riders,
+    commands = CommandPool(Settings())
+    async with commands.pool:
+        writer = LocationWriter(commands, True)
+        first, second = fleet.riders
+        data = Ping(lat=18.52, lng=73.86, sequence=10)
+        left = asyncio.create_task(writer.write(first, data))
+        right = asyncio.create_task(writer.write(second, data))
+        await asyncio.sleep(0)
+        assert len(writer.active) == 1
+        left.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await left
+        row = await right
+        assert row is not None and row["id"] == second and row["revision"] == 2
+        await writer.drain()
+        assert not writer.active and not writer.pending
+        assert (
+            await fleet.value(
+                "SELECT count(*) FROM rider_locations WHERE rider_id=ANY(:ids) "
+                "AND device_sequence=10",
+                ids=fleet.riders,
+            )
+            == 2
         )
-        == 2
-    )

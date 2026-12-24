@@ -3,15 +3,16 @@
 import asyncio
 from collections.abc import Sequence
 from datetime import datetime
-from typing import Annotated, NamedTuple
+from typing import Annotated, Any, Final, NamedTuple
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, Field
-from sqlalchemy import RowMapping, text
-from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncConnection
 
 from tomato.auth import Actor, CurrentActor, Role, TokenClaims, unauthorized
+from tomato.commands import CommandPool
 from tomato.errors import ErrorResponse
 from tomato.evaluation import Point
 from tomato.reservations import PICKUP_RADIUS_M as PICKUP_RADIUS_M
@@ -49,13 +50,13 @@ class Receipt(BaseModel):
 # One row per distinct rider. The join keeps disabled and out-of-scope
 # accounts out of the write, while the LEFT JOIN preserves stale outcomes.
 # Acquire location locks in a stable order across concurrent batches.
-STORE = text("""
+STORE: Final = """
     WITH fixes AS (
         SELECT id, lat, lng, seq
-        FROM unnest(CAST(:ids AS uuid[]), CAST(:lat AS float8[]),
-                    CAST(:lng AS float8[]), CAST(:seq AS bigint[])) AS f(id,lat,lng,seq)
+        FROM unnest(CAST(%(ids)s AS uuid[]), CAST(%(lat)s AS float8[]),
+                    CAST(%(lng)s AS float8[]), CAST(%(seq)s AS bigint[])) AS f(id,lat,lng,seq)
         JOIN actors USING (id)
-        WHERE role='rider' AND enabled AND (NOT is_eval OR :enable_eval)
+        WHERE role='rider' AND enabled AND (NOT is_eval OR %(enable_eval)s)
     ), stored AS (
         INSERT INTO rider_locations AS cur (rider_id, position, device_sequence)
         SELECT id, ST_SetSRID(ST_MakePoint(lng,lat),4326)::geography, seq
@@ -73,21 +74,21 @@ STORE = text("""
     )
     SELECT id, received_at, revision, pending_at FROM fixes
     LEFT JOIN stored ON rider_id=id
-""")
+"""
 
 
 class LocationWriter:
     """Share a commit across concurrent riders without dropping individual fixes."""
 
-    def __init__(self, db: AsyncEngine, enable_eval: bool) -> None:
+    def __init__(self, db: CommandPool, enable_eval: bool) -> None:
         self.db = db
         self.enable_eval = enable_eval
-        self.slots = asyncio.Semaphore(4)
+        self.slots = asyncio.Semaphore(2)
         self.pending: dict[UUID, Ping] = {}
-        self.current: asyncio.Task[dict[UUID, RowMapping]] | None = None
-        self.active: set[asyncio.Task[dict[UUID, RowMapping]]] = set()
+        self.current: asyncio.Task[dict[UUID, dict[str, Any]]] | None = None
+        self.active: set[asyncio.Task[dict[UUID, dict[str, Any]]]] = set()
 
-    async def write(self, rider: UUID, ping: Ping) -> RowMapping | None:
+    async def write(self, rider: UUID, ping: Ping) -> dict[str, Any] | None:
         # No await between selecting a batch and joining it. Never let one
         # UPSERT touch the same target twice, even for unsequenced fixes.
         if self.current is None or rider in self.pending or len(self.pending) >= 32:
@@ -102,7 +103,7 @@ class LocationWriter:
         rows = await asyncio.shield(self.current)
         return rows.get(rider)
 
-    def _done(self, task: asyncio.Task[dict[UUID, RowMapping]]) -> None:
+    def _done(self, task: asyncio.Task[dict[UUID, dict[str, Any]]]) -> None:
         self.active.discard(task)
         if not task.cancelled():
             task.exception()  # Retrieve errors even if all waiters disconnected.
@@ -110,13 +111,13 @@ class LocationWriter:
     async def drain(self) -> None:
         await asyncio.gather(*self.active, return_exceptions=True)
 
-    async def _flush(self, batch: dict[UUID, Ping]) -> dict[UUID, RowMapping]:
+    async def _flush(self, batch: dict[UUID, Ping]) -> dict[UUID, dict[str, Any]]:
         await asyncio.sleep(0.003)
         if batch is self.pending:
             self.pending = {}
             self.current = None
-        async with self.slots, self.db.begin() as conn:
-            result = await conn.execute(
+        async with self.slots:
+            result = await self.db.query(
                 STORE,
                 {
                     "ids": list(batch),
@@ -126,7 +127,7 @@ class LocationWriter:
                     "enable_eval": self.enable_eval,
                 },
             )
-            return {row["id"]: row for row in result.mappings()}
+            return {row["id"]: row for row in result}
 
 
 @router.post(

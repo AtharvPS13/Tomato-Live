@@ -1,6 +1,7 @@
 from http import HTTPStatus
 from uuid import uuid4
 
+import psycopg
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
@@ -45,6 +46,9 @@ def install_handlers(app: FastAPI) -> None:
         field = ".".join(fields) or "request body"
         return _response(422, "INVALID_INPUT", f"Invalid {field}")
 
+    @app.exception_handler(psycopg.Error)
     @app.exception_handler(SQLAlchemyError)
-    async def database_error(request: Request, exc: SQLAlchemyError) -> JSONResponse:
+    async def database_error(
+        request: Request, exc: SQLAlchemyError | psycopg.Error
+    ) -> JSONResponse:
         return _response(503, "SERVICE_UNAVAILABLE", "Database unavailable")

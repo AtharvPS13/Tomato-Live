@@ -3,30 +3,26 @@ import os
 import time
 from collections.abc import AsyncIterator
 from contextlib import suppress
-from types import SimpleNamespace
 
 import psycopg
 import pytest
 from sqlalchemy import text
 
 from tests.fleet import Fleet
-from tomato import idle, worker
+from tomato import dispatch, worker
 from tomato.config import Settings
 from tomato.idle import Activity
 
 pytestmark = pytest.mark.anyio
 
 
-async def test_busy_loop_does_not_lose_wakeup_or_spin(monkeypatch: pytest.MonkeyPatch) -> None:
-    # Relative deadlines are measured from the last sweep, not the last notice.
-    now = time.monotonic()
-    monkeypatch.setattr(idle, "time", SimpleNamespace(monotonic=lambda: now))
+async def test_busy_loop_does_not_lose_wakeup_or_spin() -> None:
     gate = Activity()
     gate.reconcile_at = time.monotonic() + 15
     assert gate.schedule(None, None, None) == 1
     assert not await gate.required(0)
     assert gate.schedule(0, 0.4, 8) == 0.1
-    gate.schedule(0, None, None)
+    gate.schedule(0, None, 0)
     gate.schedule(None, None, None)
     assert all([await gate.required(i) for i in (0, 1, 2)])
     assert not await gate.required(3)
@@ -103,24 +99,58 @@ class TestIdleWorker:
                 await running
 
 
-async def test_single_claim_and_burst_keep_sweep_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
-    now = 100.0
-    monkeypatch.setattr(idle, "time", SimpleNamespace(monotonic=lambda: now))
+async def test_single_claim_and_burst_keep_sweep_deadline() -> None:
     gate = Activity()
-    gate.reconcile_at = now + 15
+    gate.reconcile_at = time.monotonic() + 15
     gate.schedule(0, None, 10, backlog=False)
     assert await gate.required(0)
     assert not await gate.required(1)
-    assert await gate.required(2)
-    now += 0.25
-    assert gate.schedule(None, None, 10, backlog=False) == 0.25
+    assert not await gate.required(2)
+    assert gate.schedule(None, None, 10, backlog=False) == 0.5
     assert not await gate.required(2)
     gate.schedule(0, None, 10, backlog=True)
     assert await gate.required(0) and await gate.required(1)
     assert not await gate.required(2)
-    now += 0.25
-    gate.schedule(None, None, 10, backlog=False)
-    assert await gate.required(2)
-    # An actual expiry bypasses the coalescing window.
     gate.schedule(None, None, -0.01, backlog=False)
     assert await gate.required(2)
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(os.getenv("RUN_INTEGRATION") != "1", reason="requires PostGIS")
+@pytest.mark.parametrize("client", [True], indirect=True)
+@pytest.mark.parametrize("reason", ["disabled", "stale", "missing", "expired"])
+async def test_listener_detects_invalid_pending_offer(fleet: Fleet, reason: str) -> None:
+    from tomato.idle import DEADLINES
+
+    order = await fleet.ready()
+    assert await dispatch.match_once(fleet.db, enable_eval=True)
+    rider = fleet.riders[0]
+    s = Settings()
+    async with await psycopg.AsyncConnection.connect(
+        host=s.postgres_host,
+        port=s.postgres_port,
+        dbname=s.postgres_db,
+        user=s.postgres_user,
+        password=s.postgres_password.get_secret_value(),
+        autocommit=True,
+    ) as conn:
+
+        async def pending() -> float:
+            cursor = await conn.execute(DEADLINES, {"eval": True}, prepare=True, binary=True)
+            row = await cursor.fetchone()
+            assert row is not None
+            return float(row[2])
+
+        assert await pending() > 0
+        if reason == "expired":
+            await fleet.execute("UPDATE offers SET expires_at=now() WHERE order_id=:o", o=order)
+        elif reason == "disabled":
+            await fleet.execute("UPDATE actors SET enabled=false WHERE id=:r", r=rider)
+        elif reason == "stale":
+            await fleet.execute(
+                "UPDATE rider_locations SET received_at=now()-interval '60s' WHERE rider_id=:r",
+                r=rider,
+            )
+        else:
+            await fleet.execute("DELETE FROM rider_locations WHERE rider_id=:r", r=rider)
+        assert await pending() <= 0

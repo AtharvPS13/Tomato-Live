@@ -237,6 +237,8 @@ def migrate(target: str, archive: Path) -> None:
                     "signal_tracking",
                     "screen_rider_fix",
                     "signal_dispatch",
+                    "transition_order",
+                    "resolve_offer",
                 }
                 and conn.scalar(
                     text("""
@@ -269,6 +271,8 @@ def migrate(target: str, archive: Path) -> None:
             GRANT EXECUTE ON FUNCTION
                 public.nearest_free_slot(uuid,integer,uuid[],boolean,timestamptz),
                 public.reserve_dispatch(bigint,integer),
+                public.resolve_offer(uuid,uuid),
+                public.transition_order(uuid,uuid,text,boolean,text,text),
                 public.travel_minutes(geography,geography,geography,boolean,float8)
             TO tomato
         """)
@@ -279,7 +283,10 @@ def migrate(target: str, archive: Path) -> None:
             SELECT NOT has_table_privilege('tomato','rider_slots','INSERT')
               AND NOT has_table_privilege('tomato','payment_events','DELETE')
               AND has_column_privilege('tomato','orders','initial_eta_at','UPDATE')
+              AND has_function_privilege('tomato','resolve_offer(uuid,uuid)','EXECUTE')
               AND has_function_privilege('tomato','reserve_dispatch(bigint,integer)','EXECUTE')
+              AND has_function_privilege('tomato',
+                  'transition_order(uuid,uuid,text,boolean,text,text)','EXECUTE')
         """)
             ),
             "Runtime grants are inconsistent",

@@ -10,6 +10,7 @@ from pydantic import BaseModel, SecretStr
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine
 
+from tomato.commands import CommandPool
 from tomato.errors import ErrorResponse
 
 ISSUER = "tomato-live"
@@ -81,11 +82,18 @@ async def get_engine(request: Request) -> AsyncEngine:
     return engine
 
 
+async def get_commands(request: Request) -> CommandPool:
+    """Only for operations that are atomic in a single SQL statement."""
+    engine: CommandPool = request.app.state.commands
+    return engine
+
+
 async def get_secret(request: Request) -> SecretStr:
     secret: SecretStr = request.app.state.jwt_secret
     return secret
 
 
+Commands = Annotated[CommandPool, Depends(get_commands)]
 Database = Annotated[AsyncEngine, Depends(get_engine)]
 SigningKey = Annotated[SecretStr, Depends(get_secret)]
 

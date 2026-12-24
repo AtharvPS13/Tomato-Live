@@ -25,9 +25,12 @@ SELECT
          WHERE %(eval)s OR NOT a.is_eval ORDER BY w.due_at LIMIT 1)
     ) - statement_timestamp()))::float8,
     extract(epoch FROM ((
-        SELECT f.expires_at FROM offers f JOIN actors a ON a.id=f.rider_id
+        SELECT min(CASE WHEN NOT a.enabled OR l.received_at IS NULL
+                        THEN statement_timestamp()
+                        ELSE least(f.expires_at, l.received_at + interval '60 seconds') END)
+        FROM offers f JOIN actors a ON a.id=f.rider_id
+        LEFT JOIN rider_locations l USING (rider_id)
         WHERE f.state='PENDING' AND (%(eval)s OR NOT a.is_eval)
-        ORDER BY f.expires_at,f.id LIMIT 1
     ) - statement_timestamp()))::float8,
     (SELECT count(*)=2 FROM next_jobs WHERE run_at<=statement_timestamp())
 """
@@ -39,7 +42,6 @@ class Activity:
         self.due: set[int] = set()
         self.polling = False
         self.reconcile_at = 0.0
-        self.sweep_at = 0.0
         self.backlog = False
 
     def publish(self) -> None:
@@ -79,10 +81,11 @@ class Activity:
                     self.due.add(1)
             delay = min(delay, match if match > 0 else 0.1)
         if pending is not None:
-            if pending <= 0 or self.sweep_at <= now:
+            # The scan already checked GPS age and disabled riders. Schedule
+            # the locking sweep only for work, preserving the 500 ms recheck.
+            if pending <= 0:
                 self.due.add(2)
-                self.sweep_at = now + 0.5
-            delay = min(delay, pending if pending > 0 else 0.5, self.sweep_at - now)
+            delay = min(delay, pending if pending > 0 else 0.5, 0.5)
         until_check = self.reconcile_at - now
         if until_check <= 0 or (maintenance is not None and maintenance <= 0):
             self.due.add(3)

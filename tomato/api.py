@@ -5,6 +5,7 @@ import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
+import psycopg
 from fastapi import FastAPI, HTTPException, Response
 from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 from sqlalchemy.exc import SQLAlchemyError
@@ -23,6 +24,7 @@ from tomato import (
     support,
     tracking,
 )
+from tomato.commands import CommandPool
 from tomato.config import Settings
 from tomato.db import check_database, create_engine
 from tomato.errors import ErrorResponse, install_handlers
@@ -61,7 +63,10 @@ def create_app() -> FastAPI:
     secret = settings.jwt_secret
     if secret is None or len(secret.get_secret_value().strip().encode()) < 32:
         raise ValueError("Set JWT_SECRET to a random signing key of at least 32 bytes")
-    engine = create_engine(settings)
+    # Keep the 10-session budget. Short, atomic statements need neither a
+    # client-held transaction nor a wait behind multi-step order processing.
+    engine = create_engine(settings, pool_size=4)
+    commands = CommandPool(settings)
     # The two tracking readers must not queue behind order and GPS writes.
     tracking_db = create_engine(settings, pool_size=2)
     warmup = asyncio.Lock()
@@ -89,11 +94,12 @@ def create_app() -> FastAPI:
         if key and key.get_secret_value().strip():
             app.state.support_model = Gemini(key.get_secret_value(), settings.gemini_model)
         try:
+            await commands.pool.open()
             async with app.state.tracking.running():
                 yield
         finally:
             await app.state.locations.drain()
-            await asyncio.gather(engine.dispose(), tracking_db.dispose())
+            await asyncio.gather(engine.dispose(), commands.pool.close(), tracking_db.dispose())
             if app.state.support_model:
                 await app.state.support_model.close()
 
@@ -102,7 +108,8 @@ def create_app() -> FastAPI:
     app.state.web_origins = settings.web_origins
     # Each Argon2 verification uses 19 MiB, independent of the per-IP budget.
     app.state.login_slots = asyncio.Semaphore(2)
-    app.state.locations = riders.LocationWriter(engine, settings.enable_eval)
+    app.state.commands = commands
+    app.state.locations = riders.LocationWriter(commands, settings.enable_eval)
     app.state.login_proxy = settings.login_proxy
     app.state.login_limits = Buckets(10) if settings.enable_rate_limits else None
     app.state.support_limits = Buckets(5) if settings.enable_rate_limits else None
@@ -149,8 +156,9 @@ def create_app() -> FastAPI:
                 async with warmup:
                     if not readers_ready:
                         async with tracking_db.connect(), tracking_db.connect():
+                            await commands.query("SELECT 1", {})
                             readers_ready = True
-        except (SQLAlchemyError, OSError) as exc:
+        except (SQLAlchemyError, OSError, psycopg.Error) as exc:
             if settings.worker_heartbeat:
                 report("db_unavailable")
             else:
