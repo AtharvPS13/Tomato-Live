@@ -7,6 +7,8 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, HTTPException, Response
 from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 from sqlalchemy.exc import SQLAlchemyError
+from starlette.middleware.cors import CORSMiddleware
+from starlette.types import ASGIApp
 
 from tomato import (
     accounts,
@@ -29,6 +31,28 @@ from tomato.support_model import Gemini
 from tomato.tracking_hub import TrackingHub
 
 logger = logging.getLogger("uvicorn.error")
+
+
+class WebAPI(FastAPI):
+    def build_middleware_stack(self) -> ASGIApp:
+        stack = super().build_middleware_stack()
+        if not self.state.web_origins:
+            return stack
+        # Include the framework's outer error handler without wrapping response streams.
+        return CORSMiddleware(
+            stack,
+            allow_origins=self.state.web_origins.split(","),
+            allow_methods=["GET", "POST", "OPTIONS"],
+            allow_headers=[
+                "Accept",
+                "Authorization",
+                "Content-Type",
+                "Idempotency-Key",
+                "Last-Event-ID",
+            ],
+            expose_headers=["Retry-After", "Date"],
+            allow_credentials=False,
+        )
 
 
 def create_app() -> FastAPI:
@@ -55,8 +79,9 @@ def create_app() -> FastAPI:
             if app.state.support_model:
                 await app.state.support_model.close()
 
-    app = FastAPI(title="Tomato Live", version="0.1.0", lifespan=lifespan, redoc_url=None)
+    app = WebAPI(title="Tomato Live", version="0.1.0", lifespan=lifespan, redoc_url=None)
 
+    app.state.web_origins = settings.web_origins
     # Each Argon2 verification uses 19 MiB, independent of the per-IP budget.
     app.state.login_slots = asyncio.Semaphore(2)
     app.state.gps_writes = asyncio.Semaphore(4)

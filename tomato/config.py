@@ -1,6 +1,7 @@
 from pathlib import Path
+from urllib.parse import urlsplit
 
-from pydantic import Field, SecretStr
+from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy import URL
 
@@ -19,12 +20,35 @@ class Settings(BaseSettings):
     enable_surge_wakeups: bool = False
     enable_rate_limits: bool = False
     enable_route_batching: bool = False
+    web_origins: str = ""
     login_proxy: str | None = None
     jwt_secret: SecretStr | None = None
     webhook_secret: SecretStr | None = None
     webhook_tolerance_seconds: int = Field(default=300, ge=1, le=3600)
     gemini_api_key: SecretStr | None = None
     gemini_model: str = "gemini-3.1-flash-lite"
+
+    @field_validator("web_origins")
+    @classmethod
+    def validate_origins(cls, value: str) -> str:
+        if not value:
+            return value
+        origins = [origin.strip() for origin in value.split(",")]
+        for origin in origins:
+            parts = urlsplit(origin)
+            local = parts.hostname in ("localhost", "127.0.0.1", "::1")
+            if (
+                not parts.hostname
+                or parts.username is not None
+                or parts.scheme not in (("https", "http") if local else ("https",))
+                or origin != f"{parts.scheme}://{parts.netloc}"
+                or any(c in origin for c in "*\\")
+                or any(c.isspace() for c in origin)
+                or not origin.isascii()
+                or parts.port == 0
+            ):
+                raise ValueError("Use exact HTTPS origins or a local development origin")
+        return ",".join(origins)
 
     @property
     def database_url(self) -> URL:
