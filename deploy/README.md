@@ -41,6 +41,36 @@ The harness fails if the kernel cannot enforce 0.1 CPU and 512 MiB.
 digest, SHA, flags, effective limits, CPU throttling, peak memory, restarts,
 database size and both network counters. Count outbound bytes separately.
 
+## Manual GitHub Actions rehearsal
+
+The [rehearsal workflow](../.github/workflows/rehearsal.yml) is manual only.
+GitHub requires the workflow file on the default branch for manual dispatch.
+After authorization, check included Linux runner minutes and block paid
+overages in billing before choosing **Actions → Release rehearsal → Run
+workflow**. Use a reviewed ref. This job needs no provider keys, writes no
+artifacts and cannot deploy. It uses one standard Ubuntu runner. Only the
+release container is limited. PostgreSQL and the test driver use the runner.
+
+Start with smoke. The job checks the effective CPU and memory controls and
+fails closed. Each longer profile is a separate manual choice. The timeout
+is an upper bound for one invocation, not a usage estimate.
+
+| Choice | Maximum minutes | Test |
+| --- | ---: | --- |
+| smoke | 15 | Proxy, signed orders, TLS, all bonuses and encrypted restore |
+| paced | 45 | Three independent timed runs with idle, route and surge enabled |
+| mixed | 105 | Three control and combined pairs plus each bonus alone |
+| saturation | 30 | Hold and drain, with bonuses off and on |
+| quiet-idle | 80 | One hour of monitored idle traffic and first delivery |
+| quiet-polling | 80 | Repeat with the original polling schedule |
+
+Run the same sequence locally with `bash deploy/qualify.sh PROFILE`. The
+driver forces strict limits even if diagnostics was set in the shell.
+Workloads stop at the first failure. Inspect the job log for the image,
+commit, timing, audit, cgroup and transfer counters. Compare controls on
+the same runner. These jobs do not test actual provider quotas, ingress,
+India latency, external alerts or a hosted 24-hour run.
+
 ## Trusted database runner
 
 Only operate on a dedicated, approved Supabase Free project in Singapore.

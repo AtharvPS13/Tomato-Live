@@ -36,6 +36,9 @@ resources() {
 cleanup() {
     if (( $? != 0 )); then
         docker compose ps -a
+        if docker compose ps --services | grep -qx release; then
+            resources failure || true
+        fi
         docker compose logs --tail 80 release | grep -E 'exited code=|listener|Worker started|Tracking batch' || true
     fi
     docker compose down --timeout 15 -v
@@ -205,11 +208,29 @@ SQL
         echo "PASS encrypted restore with identical order identities and states"
         ;;
 
+    quiet)
+        start=$SECONDS
+        for minute in {0..60..5}; do
+            remaining=$((start + minute * 60 - SECONDS))
+            if ((remaining > 0)); then sleep "$remaining"; fi
+            printf 'minute=%s ' "$minute"
+            date -u +%FT%TZ
+            curl --noproxy '*' -fsS --max-time 5 "$API_BASE/health/ready" |
+                grep -Fx '{"status":"ready"}'
+        done
+        resources quiet-end
+        python -m tests.tracking_proxy --url "$API_BASE"
+        docker compose exec -T db psql -XAt -U audit_test -d tomato -v ON_ERROR_STOP=1 \
+            -c "SELECT extract(epoch FROM min(f.offered_at)-o.ready_at)
+                FROM orders o JOIN offers f ON f.order_id=o.id
+                GROUP BY o.id ORDER BY o.placed_at LIMIT 1" |
+            awk 'NF {print "First dispatch seconds", $1; ok=($1>=0 && $1<2)} END {exit !ok}'
+        ;;
     load) shift; python -m tests.dispatch_load --url "$API_BASE" "$@" ;;
     *) echo "Unknown profile" >&2; exit 1 ;;
 esac
 resources after
-if [[ "$profile" == load ]]; then
+if [[ "$profile" == load || "$profile" == quiet ]]; then
     # The application can recover internally even as rider-visible deadlines slip.
     docker compose logs release | awk '
         /Tracking batch .*failed/ {reads++}

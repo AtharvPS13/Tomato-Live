@@ -1,0 +1,69 @@
+name: Release rehearsal
+
+on:
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: "Disposable test only. Check included Linux minutes and block paid overages first."
+        type: choice
+        required: true
+        default: smoke
+        options: [smoke, paced, mixed, saturation, quiet-idle, quiet-polling]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-rehearsal
+  cancel-in-progress: false
+
+jobs:
+  rehearsal:
+    runs-on: ubuntu-24.04
+    timeout-minutes: ${{ inputs.profile == 'smoke' && 15 || inputs.profile == 'paced' && 45 || inputs.profile == 'saturation' && 30 || inputs.profile == 'mixed' && 105 || 80 }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      PROFILE: ${{ inputs.profile }}
+      ENABLE_IDLE_WAKEUPS: "true"
+      ENABLE_RATE_LIMITS: "false"
+      ENABLE_ROUTE_BATCHING: "true"
+      ENABLE_SURGE_WAKEUPS: "true"
+      GEMINI_API_KEY: ""
+      LIMIT_MODE: strict
+      RELEASE_IMAGE: tomato-release:rehearsal
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Build the isolated image and verify kernel limits
+        run: |
+          docker build -f deploy/render/Dockerfile -t "$RELEASE_IMAGE" .
+          docker run --rm --memory 512m --memory-swap 512m --cpus 0.1 \
+            --entrypoint sh "$RELEASE_IMAGE" -ec '
+              cat /sys/fs/cgroup/cpu.max /sys/fs/cgroup/memory.max
+              test "$(cat /sys/fs/cgroup/cpu.max)" = "10000 100000"
+              test "$(cat /sys/fs/cgroup/memory.max)" = "536870912"
+            '
+      - name: Prepare the external test runner
+        run: |
+          # Reuse the release build's locked uv and the DB image's PG17 client.
+          mkdir "$RUNNER_TEMP/tools"
+          uv_image=$(awk '/^COPY --from=ghcr.io\/astral-sh\/uv:/ {sub("--from=","",$2); print $2}' deploy/render/Dockerfile)
+          db_image=$(awk '$1=="image:" && $2 ~ /^postgis\// {print $2}' deploy/render/compose.yaml)
+          for image in "$uv_image" "$db_image"; do
+            container=$(docker create "$image" /bin/true)
+            if [[ "$image" == "$db_image" ]]; then
+              docker cp "$container:/usr/lib/postgresql/17/bin/pg_dump" "$RUNNER_TEMP/tools/pg_dump"
+            else
+              docker cp "$container:/uv" "$RUNNER_TEMP/tools/uv"
+            fi
+            docker rm "$container"
+          done
+          export PATH="$RUNNER_TEMP/tools:$PATH"
+          echo "$RUNNER_TEMP/tools" >> "$GITHUB_PATH"
+          pg_dump --version | grep 'PostgreSQL) 17\.'
+          uv sync --locked --group load --python 3.12
+      - name: Run selected profile on fresh fixtures
+        run: bash deploy/qualify.sh "$PROFILE"
