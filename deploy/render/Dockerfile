@@ -5,15 +5,14 @@ WORKDIR /app
 COPY pyproject.toml uv.lock ./
 RUN --mount=type=secret,id=proxy_ca \
     if [ -f /run/secrets/proxy_ca ]; then export SSL_CERT_FILE=/run/secrets/proxy_ca; fi && \
-    uv sync --locked --no-dev --no-install-project --no-cache --compile-bytecode
+    uv sync --locked --no-dev --group release --no-install-project --no-cache --compile-bytecode
 
 FROM python AS release
 WORKDIR /app
 COPY --from=deps /app/.venv /app/.venv
 COPY --from=caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0 /usr/bin/caddy /usr/local/bin/caddy
 COPY --chmod=0444 deploy/render/Caddyfile deploy/render/launch.py ./
-COPY tomato tomato
-RUN chmod -R a=rX tomato
+COPY --chmod=u=rwX,go=rX tomato tomato
 ENV PATH="/app/.venv/bin:$PATH" PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 USER 10001:10001
 ENTRYPOINT ["python", "/app/launch.py"]
