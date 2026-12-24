@@ -49,7 +49,7 @@ class Fleet:
                 "delivery": {"lat": lat, "lng": lng},
             },
         )
-        assert response.status_code == 201
+        assert response.status_code == 201, f"Checkout HTTP {response.status_code}"
         return UUID(response.json()["id"])
 
     async def pay(self, order: UUID) -> None:
@@ -69,12 +69,13 @@ class Fleet:
             content=raw,
             headers={"X-Signature": f"t={ts},v1={mac.hexdigest()}"},
         )
-        assert paid.status_code == 200
+        assert paid.status_code == 200, f"Webhook HTTP {paid.status_code}"
 
     async def pay_and_prepare(self, order: UUID) -> None:
         await self.pay(order)
         for stage in ("ACCEPTED", "READY"):
-            assert (await self.move(order, self.restaurant, stage)).status_code == 200
+            result = await self.move(order, self.restaurant, stage)
+            assert result.status_code == 200, f"{stage} HTTP {result.status_code}"
 
     async def ready(self) -> UUID:
         order = await self.create_order()

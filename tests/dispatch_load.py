@@ -248,7 +248,8 @@ async def simulate(fleet: Fleet, burst: bool, support_burst: bool, mixed: bool) 
 
     async def finish(order: UUID) -> None:
         for stage in ("PICKED_UP", "DELIVERED"):
-            assert (await fleet.move(order, accepted[order], stage)).status_code == 200
+            result = await fleet.move(order, accepted[order], stage)
+            assert result.status_code == 200, f"{stage} HTTP {result.status_code}"
         delivered.add(order)
 
     async def deliveries() -> None:
