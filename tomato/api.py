@@ -23,6 +23,7 @@ from tomato import (
 from tomato.config import Settings
 from tomato.db import check_database, create_engine
 from tomato.errors import ErrorResponse, install_handlers
+from tomato.progress import healthy
 from tomato.rate_limits import Buckets
 from tomato.support_model import Gemini
 from tomato.tracking_hub import TrackingHub
@@ -56,6 +57,8 @@ def create_app() -> FastAPI:
 
     app = FastAPI(title="Tomato Live", version="0.1.0", lifespan=lifespan, redoc_url=None)
 
+    # Each Argon2 verification uses 19 MiB, independent of the per-IP budget.
+    app.state.login_slots = asyncio.Semaphore(2)
     app.state.gps_writes = asyncio.Semaphore(4)
     app.state.login_proxy = settings.login_proxy
     app.state.login_limits = Buckets(10) if settings.enable_rate_limits else None
@@ -93,6 +96,8 @@ def create_app() -> FastAPI:
     @app.get("/health/ready", tags=["health"], responses={503: {"model": ErrorResponse}})
     async def ready() -> dict[str, str]:
         nonlocal readers_ready
+        if settings.worker_heartbeat and not healthy(settings.worker_heartbeat):
+            raise HTTPException(503, "Worker unavailable")
         try:
             async with asyncio.timeout(5):
                 await check_database(engine)

@@ -1,0 +1,58 @@
+# Rehearsal only. No Compose API or extra worker can share this queue.
+services:
+  db:
+    image: postgis/postgis:17-3.7
+    environment:
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?}
+      POSTGRES_DB: tomato
+    entrypoint:
+      - bash
+      - -ec
+      - |
+        openssl req -new -x509 -nodes -days 1 -newkey rsa:2048 \
+          -keyout /tmp/db.key -out /tmp/db.crt -subj /CN=db \
+          -addext 'subjectAltName=DNS:db,IP:127.0.0.1' 2>/dev/null
+        chmod 600 /tmp/db.key
+        chown postgres /tmp/db.key
+        exec docker-entrypoint.sh postgres -c ssl=on -c ssl_cert_file=/tmp/db.crt \
+          -c ssl_key_file=/tmp/db.key -c log_statement=none
+    tmpfs:
+      - /docker-entrypoint-initdb.d
+      - /var/lib/postgresql/data
+    ports: ["127.0.0.1::5432"]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres", "-d", "tomato"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  release:
+    image: ${RELEASE_IMAGE:?}
+    cpus: 0.1
+    mem_limit: 512m
+    memswap_limit: 512m
+    read_only: true
+    tmpfs: ["/tmp:rw,noexec,nosuid,size=16m,mode=1777"]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    stop_grace_period: 15s
+    ports: ["127.0.0.1::10000"]
+    volumes:
+      - ${PGSSLROOTCERT:?}:/etc/database-ca.crt:ro
+    environment:
+      PORT: "10000"
+      PGSSLMODE: verify-full
+      PGSSLROOTCERT: /etc/database-ca.crt
+      POSTGRES_HOST: db
+      POSTGRES_PORT: "5432"
+      POSTGRES_USER: tomato
+      POSTGRES_DB: tomato
+      POSTGRES_PASSWORD: ${APP_PASSWORD:?}
+      JWT_SECRET: ${JWT_SECRET:?}
+      WEBHOOK_SECRET: ${WEBHOOK_SECRET:?}
+      ENABLE_EVAL: "true"
+      ENABLE_IDLE_WAKEUPS: ${ENABLE_IDLE_WAKEUPS:-false}
+      ENABLE_SURGE_WAKEUPS: ${ENABLE_SURGE_WAKEUPS:-false}
+      ENABLE_RATE_LIMITS: ${ENABLE_RATE_LIMITS:-false}
+      ENABLE_ROUTE_BATCHING: ${ENABLE_ROUTE_BATCHING:-false}
+      WEB_ORIGINS: ${WEB_ORIGINS:-http://localhost:5173}

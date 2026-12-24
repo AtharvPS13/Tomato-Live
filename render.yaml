@@ -1,0 +1,32 @@
+# yaml-language-server: $schema=https://render.com/schema/render.yaml.json
+previews:
+  generation: "off"
+services:
+  - type: web
+    name: tomato-live-api
+    runtime: docker
+    branch: main
+    region: singapore
+    plan: free
+    autoDeployTrigger: "off"
+    dockerfilePath: ./deploy/render/Dockerfile
+    dockerContext: .
+    healthCheckPath: /health/live
+    envVars:
+      - {key: POSTGRES_HOST, sync: false}
+      - {key: POSTGRES_PORT, value: "5432"}
+      - {key: POSTGRES_DB, sync: false}
+      - {key: POSTGRES_USER, sync: false}
+      - {key: POSTGRES_PASSWORD, sync: false}
+      - {key: PGSSLMODE, value: verify-full}
+      - {key: PGSSLROOTCERT, value: /etc/secrets/database-ca.crt}
+      - {key: JWT_SECRET, sync: false}
+      - {key: WEBHOOK_SECRET, sync: false}
+      - {key: WEBHOOK_TOLERANCE_SECONDS, value: "300"}
+      - {key: WEB_ORIGINS, sync: false}
+      - {key: ENABLE_EVAL, value: "false"}
+      - {key: ENABLE_RATE_LIMITS, value: "false"}
+      - {key: ENABLE_ROUTE_BATCHING, value: "false"}
+      - {key: ENABLE_SURGE_WAKEUPS, value: "false"}
+      - {key: ENABLE_IDLE_WAKEUPS, value: "false"}
+      - {key: GEMINI_MODEL, value: gemini-3.1-flash-lite}
