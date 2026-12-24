@@ -1,5 +1,15 @@
 {
 	admin off
+	# Proxy errors can otherwise include token-bearing URLs and signature headers.
+	log default {
+		format filter {
+			wrap json
+			fields {
+				request delete
+				resp_headers delete
+			}
+		}
+	}
 	auto_https off
 	persist_config off
 	grace_period 5s

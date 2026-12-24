@@ -1,3 +1,4 @@
+import logging
 import time
 from pathlib import Path
 
@@ -33,8 +34,9 @@ def test_heartbeat_requires_every_loop(tmp_path: Path, monkeypatch: pytest.Monke
 
 @pytest.mark.anyio
 async def test_stale_worker_has_no_side_effects(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
+    caplog.set_level(logging.INFO, logger="uvicorn.error")
     path = tmp_path / "progress"
     monkeypatch.setenv("WORKER_HEARTBEAT", str(path))
     monkeypatch.setenv("POSTGRES_PASSWORD", "unused")
@@ -47,3 +49,5 @@ async def test_stale_worker_has_no_side_effects(
             response = await client.get("/health/ready")
             assert response.status_code == 503
             assert "Worker unavailable" in response.text
+    assert caplog.text.count('"state": "worker_unavailable"') == 1
+    assert '"fallbacks"' in caplog.text and "unused" not in caplog.text

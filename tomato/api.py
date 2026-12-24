@@ -1,6 +1,7 @@
 import asyncio
 import json
 import logging
+import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
@@ -65,6 +66,22 @@ def create_app() -> FastAPI:
     tracking_db = create_engine(settings, pool_size=2)
     warmup = asyncio.Lock()
     readers_ready = False
+    last_state = ""
+    last_report = 0.0
+
+    def report(state: str) -> None:
+        nonlocal last_state, last_report
+        now = time.monotonic()
+        if not settings.worker_heartbeat or (last_state == state and now - last_report < 240):
+            return
+        last_state, last_report = state, now
+        counts = {
+            sample.labels["reason"]: int(sample.value)
+            for metric in support.FALLBACK.collect()
+            for sample in metric.samples
+            if sample.name == "support_fallback_total"
+        }
+        logger.info(json.dumps({"event": "readiness", "state": state, "fallbacks": counts}))
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
@@ -122,6 +139,7 @@ def create_app() -> FastAPI:
     async def ready() -> dict[str, str]:
         nonlocal readers_ready
         if settings.worker_heartbeat and not healthy(settings.worker_heartbeat):
+            report("worker_unavailable")
             raise HTTPException(503, "Worker unavailable")
         try:
             async with asyncio.timeout(5):
@@ -132,8 +150,12 @@ def create_app() -> FastAPI:
                         async with tracking_db.connect(), tracking_db.connect():
                             readers_ready = True
         except (SQLAlchemyError, OSError) as exc:
-            logger.warning(json.dumps({"event": "db_unavailable", "error": type(exc).__name__}))
+            if settings.worker_heartbeat:
+                report("db_unavailable")
+            else:
+                logger.warning(json.dumps({"event": "db_unavailable", "error": type(exc).__name__}))
             raise HTTPException(503, "Database unavailable") from exc
+        report("ready")
         return {"status": "ready"}
 
     @app.get("/metrics", include_in_schema=False)
