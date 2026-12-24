@@ -365,3 +365,80 @@ async def test_cancellation_and_pickup_have_one_winner(shop: Shop) -> None:
     assert shop.db.scalar(text("SELECT state FROM offers WHERE order_id=:id"), {"id": order}) == (
         "ASSIGNED" if expected == "PICKED_UP" else "REVOKED"
     )
+
+
+async def test_failed_transition_rolls_back_slot_and_milestone(shop: Shop) -> None:
+    order = await shop.ready()
+    shop.offer(order)
+    assert (await shop.move(order, "rider", "PICKED_UP")).status_code == 200
+    # A fault after the slot release must roll the entire transition back.
+    shop.db.execute(
+        text("""
+            INSERT INTO order_events(order_id,version,kind)
+            SELECT id,version+1,'TEST_CONFLICT' FROM orders WHERE id=:id
+        """),
+        {"id": order},
+    )
+    shop.db.commit()
+    assert (await shop.move(order, "rider", "DELIVERED")).status_code == 503
+    assert shop.db.scalar(
+        text("""
+            SELECT o.status='PICKED_UP' AND o.delivered_at IS NULL
+               AND f.state='ASSIGNED' AND f.released_at IS NULL
+            FROM orders o JOIN offers f ON o.id=f.order_id WHERE o.id=:id
+        """),
+        {"id": order},
+    )
+    shop.db.execute(
+        text("DELETE FROM order_events WHERE order_id=:id AND kind='TEST_CONFLICT'"),
+        {"id": order},
+    )
+    shop.db.commit()
+    assert (await shop.move(order, "rider", "DELIVERED")).status_code == 200
+    assert shop.events(order).count("DELIVERED") == 1
+
+
+async def test_transition_function_is_restricted_to_application_role(shop: Shop) -> None:
+    assert shop.db.scalar(
+        text("""
+            SELECT count(*)=2 AND bool_and(
+                NOT p.prosecdef AND has_function_privilege(current_user,p.oid,'EXECUTE')
+                AND NOT EXISTS (
+                    SELECT FROM aclexplode(coalesce(p.proacl,acldefault('f',p.proowner))) a
+                    WHERE a.grantee=0 AND a.privilege_type='EXECUTE'
+                )
+            )
+            FROM pg_proc p
+            WHERE p.oid IN (
+                'transition_order(uuid,uuid,text,boolean,text,text)'::regprocedure,
+                'resolve_offer(uuid,uuid)'::regprocedure
+            )
+        """)
+    )
+    order = str((await shop.create()).json()["id"])
+    shop.pay(order)
+    for role, enabled in [("customer", True), ("restaurant", False)]:
+        result = shop.db.scalar(
+            text("""
+                SELECT transition_order(:id,:actor,:role,:enabled,'ACCEPTED',NULL)
+            """),
+            {"id": order, "actor": shop.ids["restaurant"], "role": role, "enabled": enabled},
+        )
+        assert result == {"error": "credentials"}
+    assert shop.events(order) == ["PLACED"]
+
+
+async def test_replay_checks_customer_even_after_restaurant_closes(shop: Shop) -> None:
+    original = await shop.create()
+    assert original.status_code == 201
+    disable = text("UPDATE actors SET enabled=false WHERE id=:id")
+    shop.db.execute(disable, {"id": shop.ids["restaurant"]})
+    shop.db.commit()
+    assert (await shop.create()).json() == original.json()
+    assert (await shop.create(total=1)).status_code == 409
+    assert (await shop.create("new")).status_code == 404
+    shop.db.execute(disable, {"id": shop.ids["customer"]})
+    shop.db.commit()
+    assert (await shop.create()).status_code == 401
+    assert (await shop.create("new")).status_code == 401
+    assert shop.events(original.json()["id"]) == ["PLACED"]

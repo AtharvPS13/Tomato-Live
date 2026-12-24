@@ -8,6 +8,8 @@ def create_engine(settings: Settings, *, pool_size: int = 10) -> AsyncEngine:
     return create_async_engine(
         settings.database_url,
         pool_pre_ping=True,
+        # Reuse warm sessions and their prepared statements between bursts.
+        pool_use_lifo=True,
         pool_size=pool_size,
         max_overflow=0,
         pool_timeout=3,
@@ -26,6 +28,7 @@ async def check_database(engine: AsyncEngine) -> None:
                 "'payment_events'::regclass, 'rider_locations'::regclass, "
                 "'dispatch_wakeups'::regclass, "
                 "'reserve_dispatch(bigint,integer)'::regprocedure, 'order_tracking'::regclass, "
-                "'screen_rider_fix()'::regprocedure"
+                "'transition_order(uuid,uuid,text,boolean,text,text)'::regprocedure, "
+                "'resolve_offer(uuid,uuid)'::regprocedure, 'screen_rider_fix()'::regprocedure"
             )
         )

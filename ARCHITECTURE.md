@@ -100,8 +100,14 @@ lack of riders do not use that budget. Process loss rolls back the claim.
 Maintenance checks for missing jobs every 15 seconds, skips quarantined work
 and warns about orders waiting longer than two minutes.
 
-The API pool allows ten database connections, with four concurrent location
-requests. Each worker process uses four connections across matching, expiry,
+The API reserves four connections for general transactions and six for
+single-statement commands. Up to two distinct-rider GPS batches can write
+concurrently. The API acknowledges each fix only after commit. Migration
+0013 moves order transitions and offer resolution into PostgreSQL functions
+that run with the caller's privileges. API acceptance and worker expiry use
+the same order, rider and offer lock sequence and deadline checks.
+
+Each worker process uses four connections across matching, expiry,
 maintenance and health probes. Both services need `ENABLE_EVAL=true` to
 dispatch synthetic orders. Normal and evaluation riders are ranked separately.
 

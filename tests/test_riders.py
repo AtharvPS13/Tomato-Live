@@ -190,3 +190,67 @@ async def test_unconfirmed_jumps_never_restore_dispatch_eligibility(fleet: Fleet
     )
     assert (await fleet.ping(rider, lat=19.5)).status_code == 202
     assert await nearest(fleet, order) == Candidate(rider, 1)
+
+
+@pytest.mark.parametrize("fleet", [(5, 1)], indirect=True)
+async def test_mixed_gps_batch_preserves_each_outcome(fleet: Fleet) -> None:
+    first, stale, jump, disabled, unsequenced = fleet.riders
+    assert (await fleet.ping(stale, sequence=7)).status_code == 200
+    await fleet.execute("UPDATE actors SET enabled=false WHERE id=:r", r=disabled)
+    results = await asyncio.gather(
+        fleet.ping(first, sequence=2**63 - 1),
+        fleet.ping(stale, sequence=6),
+        fleet.ping(jump, sequence=1, lat=19.50),
+        fleet.ping(disabled, sequence=2),
+        fleet.ping(unsequenced),
+    )
+    assert [r.status_code for r in results] == [200, 409, 202, 401, 200]
+    assert results[0].json()["revision"] == results[4].json()["revision"] == 2
+    assert results[2].json()["revision"] == 1
+    assert (
+        await fleet.value(
+            """SELECT count(*) FROM rider_locations
+           WHERE (rider_id=:first AND device_sequence=9223372036854775807)
+              OR (rider_id=:stale AND device_sequence=7 AND revision=2)
+              OR (rider_id=:jump AND pending_at IS NOT NULL AND revision=1)
+              OR (rider_id=:disabled AND device_sequence IS NULL AND revision=1)
+              OR (rider_id=:plain AND device_sequence IS NULL AND revision=2)""",
+            first=first,
+            stale=stale,
+            jump=jump,
+            disabled=disabled,
+            plain=unsequenced,
+        )
+        == 5
+    )
+
+
+async def test_cancelled_waiter_does_not_cancel_shared_commit(fleet: Fleet) -> None:
+    from tomato.commands import CommandPool
+    from tomato.config import Settings
+    from tomato.riders import LocationWriter, Ping
+
+    commands = CommandPool(Settings())
+    async with commands.pool:
+        writer = LocationWriter(commands, True)
+        first, second = fleet.riders
+        data = Ping(lat=18.52, lng=73.86, sequence=10)
+        left = asyncio.create_task(writer.write(first, data))
+        right = asyncio.create_task(writer.write(second, data))
+        await asyncio.sleep(0)
+        assert len(writer.active) == 1
+        left.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await left
+        row = await right
+        assert row is not None and row["id"] == second and row["revision"] == 2
+        await writer.drain()
+        assert not writer.active and not writer.pending
+        assert (
+            await fleet.value(
+                "SELECT count(*) FROM rider_locations WHERE rider_id=ANY(:ids) "
+                "AND device_sequence=10",
+                ids=fleet.riders,
+            )
+            == 2
+        )

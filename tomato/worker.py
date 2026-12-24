@@ -6,6 +6,7 @@ import logging
 import signal
 import time
 from collections.abc import Awaitable, Callable
+from importlib import import_module
 from pathlib import Path
 
 from sqlalchemy import text
@@ -55,6 +56,7 @@ async def repeat(
             delay = await step()
             drain = index < 2 and delay == 0
             if activity and not activity.polling and index < 2:
+                drain = drain and activity.backlog
                 delay = 0
             progress.tick(name)
             failures = 0
@@ -166,4 +168,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--check", action="store_true")
     logging.basicConfig(level=logging.INFO)
-    asyncio.run(main(parser.parse_args().check))
+    try:
+        uvloop = import_module("uvloop")
+    except ImportError:
+        asyncio.run(main(parser.parse_args().check))
+    else:
+        uvloop.run(main(parser.parse_args().check))

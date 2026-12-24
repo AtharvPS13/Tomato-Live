@@ -1,7 +1,11 @@
 """Manual Gemini function calling. Only canonical questions and public tool fields cross here."""
 
-from google import genai
-from google.genai import types
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from google.genai import types
 
 QUESTIONS = {
     "get_order_snapshot": "Where is my order?",
@@ -15,6 +19,9 @@ class InvalidReply(Exception):
 
 class Gemini:
     def __init__(self, key: str, model: str) -> None:
+        from google import genai
+        from google.genai import types
+
         self.model = model
         self.client = genai.Client(
             api_key=key,
@@ -28,6 +35,8 @@ class Gemini:
         self.client.close()
 
     async def select(self, question: str) -> types.Content:
+        from google.genai import types
+
         declarations = [
             types.FunctionDeclaration(name=name, description=f"Answer: {prompt}")
             for name, prompt in QUESTIONS.items()
@@ -58,6 +67,8 @@ class Gemini:
         self, question: str, selection: types.Content, result: dict[str, object]
     ) -> bool:
         # Preserve the signed call in the conversation. Only layout is model-controlled.
+        from google.genai import types
+
         if not selection.parts or not (call := selection.parts[0].function_call):
             raise InvalidReply
         response = await self.client.aio.models.generate_content(

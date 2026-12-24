@@ -9,12 +9,11 @@ from uuid import UUID
 
 from fastapi import APIRouter, Header, HTTPException, Request
 from pydantic import BaseModel, Field, SecretStr, ValidationError
-from sqlalchemy import text
-from sqlalchemy.ext.asyncio import AsyncConnection
 
-from tomato.auth import Database
+from tomato.auth import Commands
+from tomato.commands import CommandPool
 from tomato.errors import ErrorResponse
-from tomato.orders import Amount, Order, lock_order, record_event, transact
+from tomato.orders import Amount, Order, retry_aborted
 
 router = APIRouter(
     tags=["Payments"],
@@ -72,44 +71,49 @@ async def read_verified_body(
     return raw
 
 
-async def apply_payment(conn: AsyncConnection, event: PaymentEvent, digest: bytes) -> Order:
-    data = event.data
-    row = await lock_order(conn, data.order_id)
-    if row["payment_status"] != "PENDING":
-        raise HTTPException(409, "Payment already recorded")
-    if data.amount != row["total"]:
-        raise HTTPException(409, "Payment amount does not match order total")
-
-    late = row["status"] == "CANCELLED"
-    inserted = await conn.scalar(
-        text("""
+async def apply_payment(db: CommandPool, event: PaymentEvent, digest: bytes) -> Order:
+    # Use the locked row for every decision, including a racing cancellation.
+    # Only the winner of both payment uniqueness checks records a milestone.
+    records = await db.query(
+        """
+        WITH target AS MATERIALIZED (
+            SELECT id, status, total, payment_status
+            FROM orders WHERE id=%(order)s FOR UPDATE
+        ), receipt AS (
             INSERT INTO payment_events (event_id, order_id, amount, body_digest, outcome)
-            VALUES (:event, :order, :amount, :digest, :outcome)
-            ON CONFLICT DO NOTHING RETURNING event_id
-        """),
+            SELECT %(event)s, id, total, %(digest)s,
+                   CASE WHEN status='CANCELLED' THEN 'RECONCILE' ELSE 'APPLIED' END
+            FROM target WHERE payment_status='PENDING' AND total=%(amount)s
+            ON CONFLICT DO NOTHING RETURNING order_id, outcome
+        ), changed AS (
+            UPDATE orders SET payment_status='PAID', needs_reconciliation=(outcome='RECONCILE'),
+                version=version+1
+            FROM receipt WHERE id=receipt.order_id
+            RETURNING id, status, total, payment_status, version
+        ), logged AS (
+            INSERT INTO order_events (order_id, version, kind)
+            SELECT id, version, 'PAYMENT_SUCCEEDED' FROM changed
+        )
+        SELECT target.payment_status AS previous, target.total AS expected, changed.*
+        FROM target LEFT JOIN changed USING (id)
+        """,
         {
             "event": event.id,
-            "order": data.order_id,
-            "amount": data.amount,
+            "order": event.data.order_id,
+            "amount": event.data.amount,
             "digest": digest,
-            "outcome": "RECONCILE" if late else "APPLIED",
         },
     )
-    if inserted is None:
+    if not records:
+        raise HTTPException(404, "Order not found")
+    row = records[0]
+    if row["previous"] != "PENDING":
+        raise HTTPException(409, "Payment already recorded")
+    if row["expected"] != event.data.amount:
+        raise HTTPException(409, "Payment amount does not match order total")
+    if row["id"] is None:
         raise HTTPException(409, "Payment event already recorded")
-
-    # A confirmed payment can arrive after cancellation. Never reopen the order.
-    result = await conn.execute(
-        text("""
-            UPDATE orders SET payment_status = 'PAID', needs_reconciliation = :late,
-                              version = version + 1
-            WHERE id = :id RETURNING id, status, total, payment_status, version
-        """),
-        {"id": data.order_id, "late": late},
-    )
-    order = Order.model_validate(result.mappings().one())
-    await record_event(conn, order, "PAYMENT_SUCCEEDED", None)
-    return order
+    return Order.model_validate(row)
 
 
 @router.post(
@@ -134,7 +138,7 @@ async def apply_payment(conn: AsyncConnection, event: PaymentEvent, digest: byte
 )
 async def webhook(
     request: Request,
-    db: Database,
+    db: Commands,
     x_signature: Annotated[
         str | None, Header(description="t=<Unix seconds>,v1=<HMAC-SHA256 hex>")
     ] = None,
@@ -153,4 +157,4 @@ async def webhook(
     except ValidationError:
         raise HTTPException(422, "Invalid payment event") from None
     digest = hashlib.sha256(raw).digest()
-    return await transact(db, lambda conn: apply_payment(conn, event, digest))
+    return await retry_aborted(lambda: apply_payment(db, event, digest))
