@@ -397,3 +397,27 @@ async def test_signal_batch_stays_bounded_after_queue_growth(fleet: Fleet) -> No
         await dispatch.wake_waiters(conn, enable_eval=True)
         left = await conn.scalars(text("SELECT rider_id FROM pg_temp.dispatch_wakeups"))
         assert list(left) == fleet.riders[20:]
+
+
+@pytest.mark.parametrize("fleet", [(22, 1)], indirect=True)
+async def test_unused_supply_skips_ranking_and_keeps_signal_cap(
+    fleet: Fleet, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    await fleet.execute(
+        "UPDATE dispatch_wakeups SET due_at=now() WHERE rider_id=ANY(:ids)", ids=fleet.riders
+    )
+    monkeypatch.setattr(dispatch, "SURGE_WAKE", text("SELECT 1/0"))
+    async with fleet.db.begin() as lock:
+        await lock.execute(
+            text("SELECT 1 FROM dispatch_wakeups WHERE rider_id=:id FOR UPDATE"),
+            {"id": fleet.riders[0]},
+        )
+        await wake(fleet)
+        remaining = await lock.scalars(
+            text(
+                "SELECT rider_id FROM dispatch_wakeups WHERE rider_id=ANY(:ids) ORDER BY rider_id"
+            ),
+            {"ids": fleet.riders},
+        )
+        assert list(remaining) == [fleet.riders[0], fleet.riders[-1]]
+    assert "Surge wakeup failed" not in caplog.text

@@ -39,7 +39,8 @@
 		header_up X-Tomato-Client-IP {remote_host}
 		# Caddy flushes text/event-stream immediately and propagates disconnects.
 		transport http {
-			keepalive 2s
+			# Reuse upstream sockets across five-second GPS bursts.
+			keepalive 12s
 		}
 	}
 }

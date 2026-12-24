@@ -13,7 +13,7 @@ from sqlalchemy import RowMapping, text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
-from tomato.auth import Actor, CurrentActor, Database, Role
+from tomato.auth import Actor, CurrentActor, Database, Role, TokenClaims, unauthorized
 from tomato.errors import ErrorResponse
 from tomato.evaluation import Point
 
@@ -53,30 +53,38 @@ class StatusChange(BaseModel):
         return self
 
 
-async def transact[T](db: AsyncEngine, operation: Callable[[AsyncConnection], Awaitable[T]]) -> T:
+CHECK_WRITER = text("""
+    SELECT set_config('lock_timeout', '1s', true)
+    FROM actors WHERE id=:id AND role=:role AND enabled AND (NOT is_eval OR :enable_eval)
+""")
+
+
+async def transact[T](
+    db: AsyncEngine,
+    operation: Callable[[AsyncConnection], Awaitable[T]],
+    *,
+    actor: Actor | None,
+    enable_eval: bool = False,
+) -> T:
     """Retry the whole transaction only after PostgreSQL aborts a lock wait or deadlock."""
     for attempt in range(3):
         try:
             async with db.begin() as conn:
-                await conn.execute(text("SET LOCAL lock_timeout = '1s'"))
+                # Revalidate the signed identity on every attempt, in the same
+                # round trip that configures the transaction-local lock timeout.
+                if actor is None:  # The signed payment webhook has no user token.
+                    await conn.execute(text("SET LOCAL lock_timeout = '1s'"))
+                elif not await conn.scalar(
+                    CHECK_WRITER,
+                    {"id": actor.id, "role": actor.role.value, "enable_eval": enable_eval},
+                ):
+                    raise unauthorized()
                 return await operation(conn)
         except DBAPIError as exc:
             if getattr(exc.orig, "sqlstate", None) not in {"40P01", "55P03"} or attempt == 2:
                 raise
             await asyncio.sleep(random.uniform(0.01, 0.05))
     raise AssertionError("unreachable")
-
-
-async def record_event(
-    conn: AsyncConnection, order: Order, kind: str, actor_id: UUID | None
-) -> None:
-    await conn.execute(
-        text("""
-            INSERT INTO order_events (order_id, version, kind, actor_id)
-            VALUES (:id, :version, :kind, :actor_id)
-        """),
-        {"id": order.id, "version": order.version, "kind": kind, "actor_id": actor_id},
-    )
 
 
 async def lock_order(
@@ -106,13 +114,12 @@ async def lock_order(
 @router.post("", status_code=201)
 async def create_order(
     data: CreateOrder,
-    actor: CurrentActor,
+    actor: TokenClaims,
     db: Database,
     request: Request,
     idempotency_key: Annotated[str, Header(pattern=r"^[!-~]{1,255}$")],
 ) -> Order:
     """Submit one customer order. Reuse the same key and input to replay its original response."""
-    actor.require_role(Role.CUSTOMER)
     if len(request.headers.getlist("idempotency-key")) != 1:
         raise HTTPException(422, "Supply one Idempotency-Key")
     key = {"customer": actor.id, "key": idempotency_key}
@@ -122,15 +129,42 @@ async def create_order(
     )
 
     async def place(conn: AsyncConnection) -> Order:
-        claimed = await conn.scalar(
+        actor.require_role(Role.CUSTOMER)
+        result = await conn.execute(
             text("""
-                INSERT INTO order_requests (customer_id, request_key, digest, order_id, response)
-                VALUES (:customer, :key, :digest, :id, CAST(:response AS jsonb))
-                ON CONFLICT (customer_id, request_key) DO NOTHING RETURNING order_id
+                WITH claimed AS (
+                    INSERT INTO order_requests
+                        (customer_id, request_key, digest, order_id, response)
+                    VALUES (:customer, :key, :digest, :id, CAST(:response AS jsonb))
+                    ON CONFLICT (customer_id, request_key) DO NOTHING RETURNING order_id
+                ), placed AS (
+                    INSERT INTO orders (id, customer_id, restaurant_id, pickup, dropoff, total)
+                    SELECT claimed.order_id, :customer, a.id, a.origin,
+                           ST_SetSRID(ST_MakePoint(:lng, :lat), 4326)::geography, :total
+                    FROM actors a CROSS JOIN claimed
+                    WHERE a.id=:restaurant AND a.role='restaurant' AND a.enabled
+                        AND a.origin IS NOT NULL AND (NOT a.is_eval OR :enable_eval)
+                    RETURNING id, version, customer_id
+                ), logged AS (
+                    INSERT INTO order_events (order_id, version, kind, actor_id)
+                    SELECT id, version, 'PLACED', customer_id FROM placed
+                )
+                SELECT EXISTS(SELECT FROM claimed), EXISTS(SELECT FROM placed)
             """),
-            {**key, "id": order.id, "digest": digest, "response": order.model_dump_json()},
+            {
+                **key,
+                "id": order.id,
+                "digest": digest,
+                "response": order.model_dump_json(),
+                "restaurant": data.restaurant_id,
+                "total": data.total,
+                "lat": data.delivery.lat,
+                "lng": data.delivery.lng,
+                "enable_eval": request.app.state.enable_eval,
+            },
         )
-        if claimed is None:
+        claimed, inserted = result.one()
+        if not claimed:
             # A separate READ COMMITTED statement sees the winner after its commit.
             prior = (
                 await conn.execute(
@@ -145,31 +179,11 @@ async def create_order(
                 raise HTTPException(409, "Idempotency key already used for different input")
             return Order.model_validate(prior.response)
 
-        inserted = await conn.scalar(
-            text("""
-                INSERT INTO orders (id, customer_id, restaurant_id, pickup, dropoff, total)
-                SELECT :id, :customer, id, origin,
-                       ST_SetSRID(ST_MakePoint(:lng, :lat), 4326)::geography, :total
-                FROM actors WHERE id = :restaurant AND role = 'restaurant' AND enabled
-                    AND origin IS NOT NULL AND (NOT is_eval OR :enable_eval)
-                RETURNING id
-            """),
-            {
-                "id": order.id,
-                "customer": actor.id,
-                "restaurant": data.restaurant_id,
-                "total": data.total,
-                "lat": data.delivery.lat,
-                "lng": data.delivery.lng,
-                "enable_eval": request.app.state.enable_eval,
-            },
-        )
-        if inserted is None:
+        if not inserted:
             raise HTTPException(404, "Restaurant or pickup location unavailable")
-        await record_event(conn, order, "PLACED", actor.id)
         return order
 
-    return await transact(db, place)
+    return await transact(db, place, actor=actor, enable_eval=request.app.state.enable_eval)
 
 
 @router.get("/{order_id}")
@@ -243,15 +257,17 @@ async def live_offer(conn: AsyncConnection, order_id: UUID) -> RowMapping | None
 
 
 async def release_offer(conn: AsyncConnection, offer: RowMapping, target: Stage) -> None:
-    await conn.execute(
-        text("SELECT id FROM actors WHERE id = :id FOR NO KEY UPDATE"), {"id": offer["rider_id"]}
-    )
     released = await conn.scalar(
         text("""
-            UPDATE offers SET state = :target, released_at = clock_timestamp()
-            WHERE id = :id AND state = :expected RETURNING id
+            WITH rider AS MATERIALIZED (
+                SELECT id FROM actors WHERE id=:rider FOR NO KEY UPDATE
+            )
+            UPDATE offers f SET state=:target, released_at=clock_timestamp()
+            FROM rider WHERE f.rider_id=rider.id AND f.id=:id AND f.state=:expected
+            RETURNING f.id
         """),
         {
+            "rider": offer["rider_id"],
             "id": offer["id"],
             "expected": offer["state"],
             "target": "COMPLETED" if target == "DELIVERED" else "REVOKED",
@@ -263,7 +279,7 @@ async def release_offer(conn: AsyncConnection, offer: RowMapping, target: Stage)
 
 @router.post("/{order_id}/status")
 async def change_status(
-    order_id: UUID, data: StatusChange, actor: CurrentActor, db: Database
+    order_id: UUID, data: StatusChange, actor: TokenClaims, db: Database, request: Request
 ) -> Order:
     """Advance one stage or cancel before pickup with a reason."""
     target = data.status
@@ -300,4 +316,4 @@ async def change_status(
         )
         return Order.model_validate(result.mappings().one())
 
-    return await transact(db, advance)
+    return await transact(db, advance, actor=actor, enable_eval=request.app.state.enable_eval)

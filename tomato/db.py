@@ -8,6 +8,8 @@ def create_engine(settings: Settings, *, pool_size: int = 10) -> AsyncEngine:
     return create_async_engine(
         settings.database_url,
         pool_pre_ping=True,
+        # Reuse warm sessions and their prepared statements between bursts.
+        pool_use_lifo=True,
         pool_size=pool_size,
         max_overflow=0,
         pool_timeout=3,

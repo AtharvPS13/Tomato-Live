@@ -8,7 +8,7 @@ website stay outside it. Use isolated synthetic identities and test payments.
 ## Local qualification
 
 Use Linux with Docker Compose v2, delegated cgroup v2 CPU and memory
-controllers, Python 3.12, uv, Bash, OpenSSL, GnuPG and PostgreSQL 17 client
+controllers, Python 3.12, uv, Bash, GNU timeout, OpenSSL, GnuPG and PostgreSQL 17 client
 tools on PATH. Run from the repository root.
 
 ```bash
@@ -36,10 +36,32 @@ tracking failures, lost listeners or child restarts fail the release run.
 Review any surge fallback and any median p95 regression above 10% before
 promotion. Saturation waits are reported separately.
 
+Cold startup has a 90-second deadline. Each readiness attempt has a
+seven-second timeout. The rehearsal requires the exact ready response from
+the proxy, then checks the worker before starting the workload. The startup
+allowance does not change the two-second dispatch or five-second GPS limits.
+
 The harness fails if the kernel cannot enforce 0.1 CPU and 512 MiB.
 `LIMIT_MODE=diagnostics` permits functional diagnosis only. Record the image
 digest, SHA, flags, effective limits, CPU throttling, peak memory, restarts,
 database size and both network counters. Count outbound bytes separately.
+
+### CPU budget
+
+The API groups concurrent GPS submissions for up to 32 distinct riders into
+one transaction after a three-millisecond collection delay. Each request
+still authenticates independently and receives its own database result.
+A repeated rider starts a new batch. PostgreSQL checks the account, sequence
+and movement guard for each row. A failed commit fails the batch. At most
+four batches write concurrently and a new batch beyond 32 outstanding
+batches returns HTTP 503. The clients should retry transient failures with
+the same device sequence.
+
+The idle listener looks at the next two jobs. A single due job wakes one
+matcher. A backlog wakes both. An earlier expiry still wakes the sweep
+before its regular half-second interval. When no delayed supply jobs are
+waiting, the surge worker clears up to 20 due hints without ranking routes.
+The ordinary polling fallback remains available.
 
 ## Manual GitHub Actions rehearsal
 

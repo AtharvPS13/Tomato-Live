@@ -687,3 +687,34 @@ async def test_history_audit_catches_released_overlap(fleet: Fleet) -> None:
     )
     with pytest.raises(AssertionError, match="order_overlaps.*1.*slot_overlaps.*1"):
         await audit_reservations(fleet, completed=0)
+
+
+async def test_revocation_is_checked_on_every_hot_path(fleet: Fleet) -> None:
+    order = await fleet.ready()
+    await match(fleet)
+    rider = fleet.riders[0]
+    (offer,) = await inbox(fleet, rider)
+    await fleet.execute(
+        "UPDATE actors SET enabled=false WHERE id=ANY(:ids)",
+        ids=[rider, fleet.restaurant, fleet.customer],
+    )
+    path = f"/api/riders/{rider}/offers"
+    assert (await fleet.client.get(path, headers=fleet.auth(rider))).status_code == 401
+    assert (await accept(fleet, rider, offer["offer_id"])).status_code == 401
+    assert (
+        await fleet.move(order, fleet.restaurant, "CANCELLED", reason="closed")
+    ).status_code == 401
+    response = await fleet.client.post(
+        "/api/orders",
+        headers={**fleet.auth(fleet.customer), "Idempotency-Key": "revoked"},
+        json={
+            "restaurant_id": str(fleet.restaurant),
+            "delivery": {"lat": 18, "lng": 74},
+            "total": 1,
+        },
+    )
+    assert response.status_code == 401
+    assert await fleet.value("SELECT state='PENDING' FROM offers WHERE order_id=:o", o=order)
+    assert (
+        await fleet.value("SELECT count(*) FROM orders WHERE customer_id=:c", c=fleet.customer) == 1
+    )

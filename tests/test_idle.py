@@ -3,20 +3,24 @@ import os
 import time
 from collections.abc import AsyncIterator
 from contextlib import suppress
+from types import SimpleNamespace
 
 import psycopg
 import pytest
 from sqlalchemy import text
 
 from tests.fleet import Fleet
-from tomato import worker
+from tomato import idle, worker
 from tomato.config import Settings
 from tomato.idle import Activity
 
 pytestmark = pytest.mark.anyio
 
 
-async def test_busy_loop_does_not_lose_wakeup_or_spin() -> None:
+async def test_busy_loop_does_not_lose_wakeup_or_spin(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Relative deadlines are measured from the last sweep, not the last notice.
+    now = time.monotonic()
+    monkeypatch.setattr(idle, "time", SimpleNamespace(monotonic=lambda: now))
     gate = Activity()
     gate.reconcile_at = time.monotonic() + 15
     assert gate.schedule(None, None, None) == 1
@@ -97,3 +101,26 @@ class TestIdleWorker:
             running.cancel()
             with suppress(asyncio.CancelledError):
                 await running
+
+
+async def test_single_claim_and_burst_keep_sweep_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
+    now = 100.0
+    monkeypatch.setattr(idle, "time", SimpleNamespace(monotonic=lambda: now))
+    gate = Activity()
+    gate.reconcile_at = now + 15
+    gate.schedule(0, None, 10, backlog=False)
+    assert await gate.required(0)
+    assert not await gate.required(1)
+    assert await gate.required(2)
+    now += 0.25
+    assert gate.schedule(None, None, 10, backlog=False) == 0.25
+    assert not await gate.required(2)
+    gate.schedule(0, None, 10, backlog=True)
+    assert await gate.required(0) and await gate.required(1)
+    assert not await gate.required(2)
+    now += 0.25
+    gate.schedule(None, None, 10, backlog=False)
+    assert await gate.required(2)
+    # An actual expiry bypasses the coalescing window.
+    gate.schedule(None, None, -0.01, backlog=False)
+    assert await gate.required(2)

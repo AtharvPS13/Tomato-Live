@@ -14,7 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncConnection
 
 from tomato.auth import Database
 from tomato.errors import ErrorResponse
-from tomato.orders import Amount, Order, lock_order, record_event, transact
+from tomato.orders import Amount, Order, lock_order, transact
 
 router = APIRouter(
     tags=["Payments"],
@@ -81,11 +81,24 @@ async def apply_payment(conn: AsyncConnection, event: PaymentEvent, digest: byte
         raise HTTPException(409, "Payment amount does not match order total")
 
     late = row["status"] == "CANCELLED"
-    inserted = await conn.scalar(
+    # Only the transaction that wins both payment uniqueness checks can
+    # update the order and append its milestone. Never reopen a late payment.
+    result = await conn.execute(
         text("""
-            INSERT INTO payment_events (event_id, order_id, amount, body_digest, outcome)
-            VALUES (:event, :order, :amount, :digest, :outcome)
-            ON CONFLICT DO NOTHING RETURNING event_id
+            WITH receipt AS (
+                INSERT INTO payment_events (event_id, order_id, amount, body_digest, outcome)
+                VALUES (:event, :order, :amount, :digest, :outcome)
+                ON CONFLICT DO NOTHING RETURNING order_id
+            ), changed AS (
+                UPDATE orders SET payment_status='PAID', needs_reconciliation=:late,
+                    version=version+1
+                FROM receipt WHERE id=receipt.order_id
+                RETURNING id, status, total, payment_status, version
+            ), logged AS (
+                INSERT INTO order_events (order_id, version, kind)
+                SELECT id, version, 'PAYMENT_SUCCEEDED' FROM changed
+            )
+            SELECT * FROM changed
         """),
         {
             "event": event.id,
@@ -93,23 +106,13 @@ async def apply_payment(conn: AsyncConnection, event: PaymentEvent, digest: byte
             "amount": data.amount,
             "digest": digest,
             "outcome": "RECONCILE" if late else "APPLIED",
+            "late": late,
         },
     )
-    if inserted is None:
+    changed = result.mappings().one_or_none()
+    if changed is None:
         raise HTTPException(409, "Payment event already recorded")
-
-    # A confirmed payment can arrive after cancellation. Never reopen the order.
-    result = await conn.execute(
-        text("""
-            UPDATE orders SET payment_status = 'PAID', needs_reconciliation = :late,
-                              version = version + 1
-            WHERE id = :id RETURNING id, status, total, payment_status, version
-        """),
-        {"id": data.order_id, "late": late},
-    )
-    order = Order.model_validate(result.mappings().one())
-    await record_event(conn, order, "PAYMENT_SUCCEEDED", None)
-    return order
+    return Order.model_validate(changed)
 
 
 @router.post(
@@ -153,4 +156,4 @@ async def webhook(
     except ValidationError:
         raise HTTPException(422, "Invalid payment event") from None
     digest = hashlib.sha256(raw).digest()
-    return await transact(db, lambda conn: apply_payment(conn, event, digest))
+    return await transact(db, lambda conn: apply_payment(conn, event, digest), actor=None)

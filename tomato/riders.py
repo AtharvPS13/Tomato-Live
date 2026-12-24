@@ -1,25 +1,26 @@
 """Rider heartbeats and the spatial lookup shared with dispatch."""
 
-from collections.abc import AsyncIterator, Sequence
+import asyncio
+from collections.abc import Sequence
 from datetime import datetime
 from typing import Annotated, NamedTuple
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, Field
-from sqlalchemy import text
-from sqlalchemy.ext.asyncio import AsyncConnection
+from sqlalchemy import RowMapping, text
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
-from tomato.auth import Actor, CurrentActor, Database, Role, TokenClaims, unauthorized
+from tomato.auth import Actor, CurrentActor, Role, TokenClaims, unauthorized
 from tomato.errors import ErrorResponse
 from tomato.evaluation import Point
+from tomato.reservations import PICKUP_RADIUS_M as PICKUP_RADIUS_M
 
 router = APIRouter(
     prefix="/api/riders/{rider_id}",
     tags=["Riders"],
     responses={status: {"model": ErrorResponse} for status in (401, 403, 409, 503)},
 )
-PICKUP_RADIUS_M = 3000
 
 
 def check_rider(rider_id: UUID, actor: Actor) -> None:
@@ -45,22 +46,97 @@ class Receipt(BaseModel):
     revision: int
 
 
-async def limit_gps_writes(request: Request) -> AsyncIterator[None]:
-    # Leave database connections available for order transitions and acceptance.
-    async with request.app.state.gps_writes:
-        yield
+# One row per distinct rider. The join keeps disabled and out-of-scope
+# accounts out of the write, while the LEFT JOIN preserves stale outcomes.
+# Acquire location locks in a stable order across concurrent batches.
+STORE = text("""
+    WITH fixes AS (
+        SELECT id, lat, lng, seq
+        FROM unnest(CAST(:ids AS uuid[]), CAST(:lat AS float8[]),
+                    CAST(:lng AS float8[]), CAST(:seq AS bigint[])) AS f(id,lat,lng,seq)
+        JOIN actors USING (id)
+        WHERE role='rider' AND enabled AND (NOT is_eval OR :enable_eval)
+    ), stored AS (
+        INSERT INTO rider_locations AS cur (rider_id, position, device_sequence)
+        SELECT id, ST_SetSRID(ST_MakePoint(lng,lat),4326)::geography, seq
+        FROM fixes ORDER BY id
+        ON CONFLICT (rider_id) DO UPDATE SET
+            position = excluded.position,
+            received_at = greatest(cur.received_at, excluded.received_at),
+            revision = cur.revision + 1,
+            device_sequence = coalesce(excluded.device_sequence, cur.device_sequence)
+        WHERE CASE WHEN excluded.device_sequence IS NULL
+            THEN excluded.received_at >= greatest(cur.received_at, cur.pending_at)
+            ELSE cur.device_sequence IS NULL
+                 OR excluded.device_sequence > cur.device_sequence END
+        RETURNING rider_id, received_at, revision, pending_at
+    )
+    SELECT id, received_at, revision, pending_at FROM fixes
+    LEFT JOIN stored ON rider_id=id
+""")
+
+
+class LocationWriter:
+    """Share a commit across concurrent riders without dropping individual fixes."""
+
+    def __init__(self, db: AsyncEngine, enable_eval: bool) -> None:
+        self.db = db
+        self.enable_eval = enable_eval
+        self.slots = asyncio.Semaphore(4)
+        self.pending: dict[UUID, Ping] = {}
+        self.current: asyncio.Task[dict[UUID, RowMapping]] | None = None
+        self.active: set[asyncio.Task[dict[UUID, RowMapping]]] = set()
+
+    async def write(self, rider: UUID, ping: Ping) -> RowMapping | None:
+        # No await between selecting a batch and joining it. Never let one
+        # UPSERT touch the same target twice, even for unsequenced fixes.
+        if self.current is None or rider in self.pending or len(self.pending) >= 32:
+            if len(self.active) >= 32:
+                raise HTTPException(503, "Location writer busy")
+            self.pending = {}
+            self.current = asyncio.create_task(self._flush(self.pending))
+            self.active.add(self.current)
+            self.current.add_done_callback(self._done)
+        self.pending[rider] = ping
+        # A disconnected rider cannot cancel another rider's write.
+        rows = await asyncio.shield(self.current)
+        return rows.get(rider)
+
+    def _done(self, task: asyncio.Task[dict[UUID, RowMapping]]) -> None:
+        self.active.discard(task)
+        if not task.cancelled():
+            task.exception()  # Retrieve errors even if all waiters disconnected.
+
+    async def drain(self) -> None:
+        await asyncio.gather(*self.active, return_exceptions=True)
+
+    async def _flush(self, batch: dict[UUID, Ping]) -> dict[UUID, RowMapping]:
+        await asyncio.sleep(0.003)
+        if batch is self.pending:
+            self.pending = {}
+            self.current = None
+        async with self.slots, self.db.begin() as conn:
+            result = await conn.execute(
+                STORE,
+                {
+                    "ids": list(batch),
+                    "lat": [p.lat for p in batch.values()],
+                    "lng": [p.lng for p in batch.values()],
+                    "seq": [p.sequence for p in batch.values()],
+                    "enable_eval": self.enable_eval,
+                },
+            )
+            return {row["id"]: row for row in result.mappings()}
 
 
 @router.post(
     "/location",
-    dependencies=[Depends(limit_gps_writes)],
     responses={202: {"model": Receipt, "description": "Waiting for a confirming GPS fix"}},
 )
 async def location(
     rider_id: UUID,
     data: Ping,
     claims: TokenClaims,
-    db: Database,
     request: Request,
     response: Response,
 ) -> Receipt:
@@ -70,47 +146,15 @@ async def location(
     the normal cadence to confirm the movement.
     """
     check_rider(rider_id, claims)
-    # Check the active account in the write itself. A burst of GPS updates
-    # needs only one pool checkout per ping and cannot use a cached account.
-    async with db.begin() as conn:
-        result = await conn.execute(
-            text("""
-                WITH rider AS (
-                    SELECT id FROM actors WHERE id=:id AND role='rider' AND enabled
-                        AND (NOT is_eval OR :enable_eval)
-                ), stored AS (
-                    INSERT INTO rider_locations AS cur (rider_id, position, device_sequence)
-                    SELECT id, ST_SetSRID(ST_MakePoint(:lng,:lat),4326)::geography, :seq
-                    FROM rider
-                    ON CONFLICT (rider_id) DO UPDATE SET
-                        position = excluded.position,
-                        received_at = greatest(cur.received_at, excluded.received_at),
-                        revision = cur.revision + 1,
-                        device_sequence = coalesce(excluded.device_sequence, cur.device_sequence)
-                    WHERE CASE WHEN excluded.device_sequence IS NULL
-                        THEN excluded.received_at >= greatest(cur.received_at, cur.pending_at)
-                        ELSE cur.device_sequence IS NULL
-                             OR excluded.device_sequence > cur.device_sequence END
-                    RETURNING received_at, revision, pending_at
-                )
-                SELECT received_at, revision, pending_at FROM rider LEFT JOIN stored ON true
-            """),
-            {
-                "id": rider_id,
-                "lat": data.lat,
-                "lng": data.lng,
-                "seq": data.sequence,
-                "enable_eval": request.app.state.enable_eval,
-            },
-        )
-        row = result.mappings().one_or_none()
-        if row is None:
-            raise unauthorized()
-        if row["revision"] is None:
-            raise HTTPException(409, "Stale rider location")
-        if row["pending_at"] is not None:
-            response.status_code = 202
-        return Receipt.model_validate(row)
+    writer: LocationWriter = request.app.state.locations
+    row = await writer.write(rider_id, data)
+    if row is None:
+        raise unauthorized()
+    if row["revision"] is None:
+        raise HTTPException(409, "Stale rider location")
+    if row["pending_at"] is not None:
+        response.status_code = 202
+    return Receipt.model_validate(row)
 
 
 class Candidate(NamedTuple):

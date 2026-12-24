@@ -92,6 +92,7 @@ def create_app() -> FastAPI:
             async with app.state.tracking.running():
                 yield
         finally:
+            await app.state.locations.drain()
             await asyncio.gather(engine.dispose(), tracking_db.dispose())
             if app.state.support_model:
                 await app.state.support_model.close()
@@ -101,7 +102,7 @@ def create_app() -> FastAPI:
     app.state.web_origins = settings.web_origins
     # Each Argon2 verification uses 19 MiB, independent of the per-IP budget.
     app.state.login_slots = asyncio.Semaphore(2)
-    app.state.gps_writes = asyncio.Semaphore(4)
+    app.state.locations = riders.LocationWriter(engine, settings.enable_eval)
     app.state.login_proxy = settings.login_proxy
     app.state.login_limits = Buckets(10) if settings.enable_rate_limits else None
     app.state.support_limits = Buckets(5) if settings.enable_rate_limits else None

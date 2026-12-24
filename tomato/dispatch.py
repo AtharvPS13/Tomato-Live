@@ -8,8 +8,7 @@ from sqlalchemy import RowMapping, text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
-from tomato.offers import resolve
-from tomato.riders import PICKUP_RADIUS_M
+from tomato.reservations import PICKUP_RADIUS_M, resolve
 
 logger = logging.getLogger(__name__)
 
@@ -247,11 +246,24 @@ async def wake_waiters(
     """Advance nearby jobs only. A wakeup grants no rights to a rider."""
     params = {"radius": PICKUP_RADIUS_M, "enable_eval": enable_eval}
     if enable_surge_wakeups:
-        # Most ticks have no due signal. Avoid a savepoint and the spatial
-        # query altogether then. The DELETE still claims and rechecks signals.
+        # Most slot releases have no waiting orders. In the same statement
+        # snapshot, consume only the usual bounded set of hints in that case.
+        # When there is demand, leave every hint for the savepoint below.
         previous = await conn.scalar(
             text("""
-                SELECT current_setting('statement_timeout') WHERE EXISTS (
+                WITH demand AS MATERIALIZED (
+                    SELECT 1 FROM dispatch_jobs
+                    WHERE kind='match' AND wait_reason='NO_SUPPLY' AND failed_at IS NULL
+                        AND run_at>statement_timestamp() LIMIT 1
+                ), unused AS MATERIALIZED (
+                    SELECT w.rider_id FROM dispatch_wakeups w JOIN actors a ON a.id=w.rider_id
+                    WHERE w.due_at<=statement_timestamp() AND (NOT a.is_eval OR :enable_eval)
+                        AND NOT EXISTS (SELECT FROM demand)
+                    ORDER BY w.due_at, w.rider_id LIMIT 20 FOR UPDATE OF w SKIP LOCKED
+                ), cleared AS (
+                    DELETE FROM dispatch_wakeups w USING unused u WHERE w.rider_id=u.rider_id
+                )
+                SELECT current_setting('statement_timeout') FROM demand WHERE EXISTS (
                     SELECT 1 FROM dispatch_wakeups w JOIN actors a ON a.id=w.rider_id
                     WHERE w.due_at<=statement_timestamp() AND (NOT a.is_eval OR :enable_eval)
                 )

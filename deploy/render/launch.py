@@ -21,6 +21,8 @@ COMMANDS = {
         "8000",
         "--no-proxy-headers",
         "--no-access-log",
+        "--timeout-keep-alive",
+        "15",
         "--timeout-graceful-shutdown",
         "6",
     ],

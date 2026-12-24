@@ -125,8 +125,12 @@ fi
 docker compose up --no-build -d release
 export API_BASE
 API_BASE="http://$(docker compose port release 10000)"
-curl --noproxy '*' -fsS --retry 30 --retry-delay 1 --retry-all-errors "$API_BASE/health/ready"
-echo
+# Cold imports compete for the same 10 ms CPU slice as Caddy. Bound the
+# startup phase independently of all delivery deadlines and require real readiness.
+start=$SECONDS
+timeout 90s curl --noproxy '*' -fsS --max-time 7 --retry 89 --retry-delay 1 \
+    --retry-all-errors "$API_BASE/health/ready" | grep -Fx '{"status":"ready"}'
+echo "Release ready in $((SECONDS-start))s"
 docker compose exec -T release sh -ec '
     test "$(id -u)" = 10001
     test ! -e /app/.env && test ! -e /app/tests && test ! -e /app/.git
