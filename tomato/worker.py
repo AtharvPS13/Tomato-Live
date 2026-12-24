@@ -15,6 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 from tomato import dispatch
 from tomato.config import Settings
 from tomato.db import create_engine
+from tomato.idle import Activity
 from tomato.progress import Progress
 
 
@@ -35,11 +36,26 @@ async def take_job(conn: AsyncConnection, kind: str) -> int | None:
     return job_id
 
 
-async def repeat(name: str, step: Callable[[], Awaitable[float]], progress: Progress) -> None:
+async def repeat(
+    name: str,
+    step: Callable[[], Awaitable[float]],
+    progress: Progress,
+    activity: Activity | None,
+    index: int,
+) -> None:
     failures = 0
+    drain = False
     while True:
         try:
+            if activity and not drain and not failures:
+                if not await activity.required(index):
+                    # This loop observed a successful empty scan, no transaction needed.
+                    progress.tick(name)
+                    continue
             delay = await step()
+            drain = index < 2 and delay == 0
+            if activity and not activity.polling and index < 2:
+                delay = 0
             progress.tick(name)
             failures = 0
         except (SQLAlchemyError, OSError, TimeoutError) as exc:
@@ -55,9 +71,11 @@ async def run(
     enable_eval: bool = False,
     enable_surge_wakeups: bool = False,
     heartbeat: Path | None = None,
+    idle: Settings | None = None,
 ) -> None:
     next_check = 0.0
     progress = Progress(heartbeat)
+    activity = Activity() if idle else None
 
     async def match() -> float:
         claimed = await dispatch.match_once(engine, enable_eval=enable_eval)
@@ -81,12 +99,16 @@ async def run(
                 await dispatch.limits(conn)
                 await dispatch.reconcile(conn, enable_eval=enable_eval)
             next_check = time.monotonic() + 15
+            if activity:
+                activity.reconcile_at = next_check
         return 0.25
 
     logging.info("Worker started")
     async with asyncio.TaskGroup() as tasks:
+        if idle and activity:
+            tasks.create_task(activity.listen(idle))
         for i, handler in enumerate((match, match, expire, maintain)):
-            tasks.create_task(repeat(f"{handler.__name__}-{i}", handler, progress))
+            tasks.create_task(repeat(f"{handler.__name__}-{i}", handler, progress, activity, i))
 
 
 async def check_worker(engine: AsyncEngine) -> None:
@@ -124,6 +146,7 @@ async def main(check: bool) -> None:
                     enable_eval=settings.enable_eval,
                     enable_surge_wakeups=settings.enable_surge_wakeups,
                     heartbeat=settings.worker_heartbeat,
+                    idle=settings if settings.enable_idle_wakeups else None,
                 )
             )
             loop = asyncio.get_running_loop()

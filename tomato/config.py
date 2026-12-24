@@ -15,6 +15,7 @@ class Settings(BaseSettings):
     postgres_password: SecretStr = Field(min_length=1)
     worker_heartbeat: Path | None = None
     enable_eval: bool = False
+    enable_idle_wakeups: bool = False
     enable_surge_wakeups: bool = False
     enable_rate_limits: bool = False
     enable_route_batching: bool = False

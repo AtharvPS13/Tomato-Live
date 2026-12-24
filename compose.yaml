@@ -68,6 +68,7 @@ services:
     environment:
       <<: *db
       ENABLE_EVAL: ${ENABLE_EVAL:-false}
+      ENABLE_IDLE_WAKEUPS: ${ENABLE_IDLE_WAKEUPS:-false}
       ENABLE_SURGE_WAKEUPS: ${ENABLE_SURGE_WAKEUPS:-false}
     command: ["python", "-m", "tomato.worker"]
     healthcheck:
