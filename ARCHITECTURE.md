@@ -17,6 +17,12 @@ Compose waits for the database and runs Alembic before starting either
 process. Only the migration container uses the database administrator
 account outside Postgres. The API and worker connect as the application role.
 
+The [evaluation release](deploy/README.md) places the proxy and both
+application processes under a single supervisor. A trusted external runner
+performs migrations. Only Caddy listens publicly. Readiness checks the
+database and the oldest successful tick from the four worker loops. A
+missing or stale tick makes readiness fail while liveness stays cheap.
+
 ## Dispatch
 
 A restaurant moving a paid order to READY inserts the match job in the same
@@ -33,6 +39,15 @@ lock the order before the rider and the exact offer. The database clock after
 lock acquisition decides if a rider is still online and within the deadline.
 A separate half-second sweep processes expired and offline pending offers.
 An assigned rider keeps the slot through pickup.
+
+With `ENABLE_IDLE_WAKEUPS` and migration 0012, one additional session
+subscribes to committed dispatch changes before scanning deadlines.
+Notifications contain no order data. The jobs, offers and supply tables
+remain authoritative. The listener schedules the earliest deadline and
+rescans within one second even if a signal is lost. Matching drains due
+work, checks for stale riders continue while offers are pending, and
+reconciliation remains periodic. A lost connection restores polling until
+LISTEN and a new scan succeed. Disabling the flag restores continuous polling.
 
 ## Tracking
 

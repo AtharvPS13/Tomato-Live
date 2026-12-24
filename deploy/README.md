@@ -1,0 +1,196 @@
+# Evaluation deployment
+
+The default Compose workflow remains in the [project guide](../README.md).
+The [Blueprint](../render.yaml) describes one manually promoted Singapore
+web service. PostgreSQL, migration tooling, load generation and the static
+website stay outside it. Use isolated synthetic identities and test payments.
+
+## Local qualification
+
+Use Linux with Docker Compose v2, delegated cgroup v2 CPU and memory
+controllers, Python 3.12, uv, Bash, OpenSSL, GnuPG and PostgreSQL 17 client
+tools on PATH. Run from the repository root.
+
+```bash
+uv sync --locked --group load
+docker build -f deploy/render/Dockerfile -t tomato-release:local .
+export ENABLE_IDLE_WAKEUPS=true ENABLE_ROUTE_BATCHING=true ENABLE_SURGE_WAKEUPS=true
+export ENABLE_RATE_LIMITS=false
+bash deploy/rehearse.sh smoke
+for run in 1 2 3; do bash deploy/rehearse.sh load || break; done
+ENABLE_RATE_LIMITS=true bash deploy/rehearse.sh smoke
+ENABLE_RATE_LIMITS=true bash deploy/rehearse.sh load --mixed --support-burst
+bash deploy/rehearse.sh load --burst
+```
+
+Each invocation creates a random project, ephemeral key, TLS database,
+one read-only release container, an external client and a read-only audit
+login. The smoke profile also restores a populated encrypted archive.
+No local Compose queue or cloud account is used. Rebuild after code changes.
+Run separate control, individual and combined bonus profiles. Compare
+medians on identical hardware. Check submission span, supply, rider HTTP
+receipt, GPS writes, streams, expiry and reservation audit alongside p95.
+Synchronize clocks before interpreting receipt measurements. A GPS batch
+that misses the next five-second deadline fails the paced gate. Recovered
+tracking failures, lost listeners or child restarts fail the release run.
+Review any surge fallback and any median p95 regression above 10% before
+promotion. Saturation waits are reported separately.
+
+The harness fails if the kernel cannot enforce 0.1 CPU and 512 MiB.
+`LIMIT_MODE=diagnostics` permits functional diagnosis only. Record the image
+digest, SHA, flags, effective limits, CPU throttling, peak memory, restarts,
+database size and both network counters. Count outbound bytes separately.
+
+## Trusted database runner
+
+Only operate on a dedicated, approved Supabase Free project in Singapore.
+Disable the Data API. Verify the region and the database owner, PostgreSQL 17,
+an empty public schema with no tomato login or a dedicated existing Tomato
+schema with its original login, and no other clients
+with CREATE in public or extensions. The runner changes grants across the
+application schema. It refuses PostGIS outside `extensions`. Don't move a live
+extension. Rehearse on a clean target instead.
+
+Use a direct endpoint or the session pooler on 5432. Use the dashboard's
+qualified login for the pooler. Never use transaction pooling for LISTEN.
+Require verify-full, the CA for this endpoint and a hostname match.
+Reserve 10 API sessions, 2 tracking readers, 1 tracking listener, 4 worker
+sessions and optionally 1 dispatch listener. Allow 36 for two overlapping
+versions plus probe, migration, monitoring and private audit headroom.
+Check per-role pool limits as well as total database capacity. A 15-session
+limit fails this configuration. Avoid overlapping versions when capacity
+is unverified.
+
+Inject the following variables into a trusted runner from a secret store.
+Keep credentials out of command lines, shell history, Docker builds and logs.
+
+| Runner variable | Source |
+| --- | --- |
+| POSTGRES_HOST, POSTGRES_PORT, POSTGRES_DB | Confirmed endpoint, 5432 and database |
+| POSTGRES_USER, POSTGRES_PASSWORD | Actual migration owner and its password |
+| PGSSLMODE, PGSSLROOTCERT | verify-full and an absolute path to the CA |
+| APP_PASSWORD | New, independent random password for first creation of tomato |
+| BACKUP_FINGERPRINT | Verified full fingerprint of an imported encryption public key |
+
+Use a private runner with the reviewed repository revision. Independently
+type the reviewed target, including the pooler suffix when applicable.
+The local harness alone uses dynamically mapped high loopback ports.
+
+```bash
+uv sync --locked
+uv run --locked alembic heads
+uv run --locked python -m deploy.migrate \
+  --confirm 'OWNER@HOST:5432/DATABASE' \
+  --backup /secure/backups/tomato-UNIQUE-UTC-STAMP.dump.gpg
+uv run --locked alembic current
+```
+
+The guard checks the connected user, database and major, serializes releases,
+streams a public-schema archive to GPG, sets owner-specific defaults and
+creates the restricted login before applying migrations in one transaction.
+The allowlist in deploy/migrate.py must include every application relation
+and function when adding future migrations. It rejects shared schemas.
+The runtime search path is specific to the database.
+The expected head is `0012`. Rerun with a new backup name to verify no pending
+revision. Existing role passwords are never rotated by this command.
+Verify login as tomato, `SHOW search_path`, `SELECT postgis_version()`, denial
+of public schema usage to web roles, grants, reservation, LISTEN from another
+session and recovery from a forced disconnect. Test pooler session affinity
+before enabling the worker. A table read alone cannot establish this.
+
+Keep the private decryption key off the host. For periodic backups use the
+same PG17 schema archive and encryption on the runner with a fresh filename.
+The archive covers application data, functions and ACLs. Preserve roles,
+credentials and extension setup separately. Restore into a new empty
+database with matching roles and PostGIS installed in extensions. Grant
+tomato usage on extensions and set its search path for that database to
+`public, extensions, pg_temp`. Then on the verified isolated target use
+
+```bash
+set -o pipefail
+gpg --decrypt /secure/backups/CHOSEN.dump.gpg |
+  pg_restore --single-transaction --no-owner --schema=public \
+    --dbname=ISOLATED_RESTORE_DATABASE
+```
+
+Verify migration revision, ownership, counts, payments, slot history and
+private tracking before considering any data recovery. Do not overwrite
+a submitted database.
+
+## Manual promotion
+
+1. Check no payment method, paid plan, automatic overage, extra instance
+   or preview is enabled. Confirm workspace hours, build minutes, both
+   providers' bandwidth, storage, project slots and current usage. Stop
+   if any signup requires billing or the workload cannot qualify.
+2. After owner authorization, validate the reviewed commit with
+   `render blueprints validate render.yaml`. Check the proposed resource
+   diff for exactly one new free Docker web service. Confirm the service
+   name is unused. Disable Blueprint auto-sync in the Dashboard as well
+   as automatic code deploys. Reject replacements or other resources.
+   The initial apply can deploy immediately. Finish the migration first.
+3. Enter all `sync: false` inputs through the provider. Set the CA as a
+   secret file named `database-ca.crt` readable by group 1000. Configure it
+   before the first successful start. The launcher refuses missing trust.
+   Later Blueprint updates ignore unsynced inputs. Recheck them manually.
+4. Promote the approved SHA, confirm the effective revision and check
+   `/health/live`, `/health/ready`, `/docs` and `/openapi.json` over HTTPS.
+   Repeat the local gates on disposable hosted fixtures from India, then
+   observe 24 hours with the intended flags. Keep judging data separate.
+
+| Web-service setting | Value or action |
+| --- | --- |
+| POSTGRES_HOST, POSTGRES_DB, POSTGRES_USER, POSTGRES_PASSWORD | Restricted tomato session login, never owner or audit |
+| POSTGRES_PORT, PGSSLMODE, PGSSLROOTCERT | 5432, verify-full, /etc/secrets/database-ca.crt |
+| JWT_SECRET, WEBHOOK_SECRET | Distinct secrets, at least 32 random bytes for JWT, evaluator test value only on isolated judging |
+| WEBHOOK_TOLERANCE_SECONDS | 300 |
+| PORT, LOGIN_PROXY | Render provides the public port. Launcher fixes API trust to 127.0.0.1 |
+| WEB_ORIGINS | Exact stable HTTPS web origin, no path or trailing slash |
+| ENABLE_EVAL | Default false. Set true for isolated synthetic judging on both processes |
+| ENABLE_IDLE_WAKEUPS | True in Blueprint after 0012. Default false in local Compose |
+| ENABLE_RATE_LIMITS | False until a verified ingress chain distinguishes independent IPs and rejects spoofing. Current Caddy uses the socket peer only |
+| ENABLE_ROUTE_BATCHING, ENABLE_SURGE_WAKEUPS | Initially false. Test separately and together before enabling |
+| GEMINI_API_KEY, GEMINI_MODEL | Omit key for tests. Optional API-only secret after free eligibility is verified. Default gemini-3.1-flash-lite |
+
+The evaluation endpoint can create actors without authentication.
+Keep real identities, paid model access and real transactions out.
+Keep all secrets out of the website. The launcher passes separate environment
+allowlists to each child. Processes share a container and are one trust domain.
+
+## Website contract
+
+Publish only the static build on a separate HTTPS origin. Its sole public
+setting is `VITE_API_BASE_URL=https://<service>.onrender.com`. Set the
+resulting exact `https://<site>.<account>.workers.dev` origin on the API.
+Use `http://localhost:5173` only during development. Use GET or POST with
+Authorization bearer, Content-Type, Accept, Idempotency-Key and Last-Event-ID
+as needed. Unauthenticated OPTIONS preflight is supported. Read Date and
+Retry-After. Use fetch streaming with a bearer header, reconnect with the last
+numeric event ID, replace state on reset and erase rider coordinates on a
+terminal event. Never send tokens in URLs or sign payments in the browser.
+
+## Monitoring and rollback
+
+After approval configure an UptimeRobot Free keyword GET every five minutes
+for the direct API `/health/ready`, matching `"status":"ready"`. Verify a
+controlled failure, recovery and owner email receipt. Monitor the site title
+separately when published. Render checks the cheap `/health/live`.
+A missing, invalid or eight-second-old worker heartbeat returns 503 from
+readiness. Allow startup retries until every loop has checked in. The private
+`python -m tomato.worker --check` inserts a probe. Public health never does.
+Render Free has no shell, so run private checks on a trusted session runner.
+
+Readiness logs report state changes and cumulative support fallback counts
+at most once per four minutes during steady operation. A restart resets the
+counters. Count worker surge fallbacks separately from the worker warnings.
+Check restart and fallback logs, pool use, backlog, p95, storage, outbound
+traffic, pause notices and free hours daily. Recheck costs after restarts
+or idle listener failures. January alone consumes 744 of 750 workspace hours.
+Allow for December, rehearsals and the 1 February UTC buffer independently.
+
+Disable a regressing flag, restart the same service and verify a paid synthetic
+delivery with replay and slot release. Turning off idle wakeups restores
+frequent polling. Watch transfer immediately. If needed roll back to the last
+compatible image at the same URL, checking saved settings and secrets.
+Migration 0012 is additive. Leave it in place on binary rollback. Never
+downgrade a live database blindly. Keep the website rollback independent.
