@@ -82,10 +82,51 @@ GRANT SELECT ON offers, orders, order_events, dispatch_jobs TO audit_test;
 GRANT SELECT(id, rider_capacity) ON actors TO audit_test;
 ALTER ROLE audit_test SET default_transaction_read_only=on;
 SQL
+owner_password=$POSTGRES_PASSWORD
 export POSTGRES_USER=audit_test POSTGRES_PASSWORD="$AUDIT_PASSWORD"
 
 case "${1:-smoke}" in
-    smoke) python -m tests.tracking_proxy --url "$API_BASE" ;;
+    smoke)
+        python -m tests.tracking_proxy --url "$API_BASE"
+        python -m tests.release_proxy
+        if [[ "${ENABLE_RATE_LIMITS:-false}" == true ]]; then
+            # A different TCP peer still gets its own login budget.
+            docker compose exec -T release python - <<'PY'
+from urllib.request import Request, urlopen
+from urllib.error import HTTPError
+request = Request("http://127.0.0.1:10000/api/auth/login",
+                  data=b'{"username":"absent","password":"x"}',
+                  headers={"Content-Type":"application/json"})
+try:
+    urlopen(request,timeout=5)
+except HTTPError as exc:
+    assert exc.code==401
+else:
+    raise AssertionError("Invalid login succeeded")
+print("PASS second TCP peer")
+PY
+        fi
+        # Back up real synthetic records, then restore into a new database.
+        POSTGRES_USER=postgres POSTGRES_PASSWORD="$owner_password" \
+            python -m deploy.migrate --confirm "$target" --backup "$scratch/paid.gpg"
+        docker compose exec -T db createdb -U postgres restored
+        docker compose exec -T db psql -v ON_ERROR_STOP=1 -U postgres -d restored <<'SQL'
+CREATE SCHEMA extensions;
+CREATE EXTENSION postgis SCHEMA extensions;
+GRANT USAGE ON SCHEMA extensions TO tomato;
+SQL
+        gpg --batch --decrypt "$scratch/paid.gpg" | docker compose exec -T db \
+            pg_restore --single-transaction --no-owner -U postgres -d restored --schema=public
+        for db in tomato restored; do
+            docker compose exec -T db psql -X -At -v ON_ERROR_STOP=1 -U tomato -d "$db" \
+                -c "SELECT o.id, status, payment_status, version, postgis_version()
+                    FROM orders o ORDER BY o.id" > "$scratch/$db.rows"
+        done
+        grep -q 'DELIVERED|PAID' "$scratch/restored.rows"
+        cmp "$scratch/tomato.rows" "$scratch/restored.rows"
+        echo "PASS encrypted restore with identical order identities and states"
+        ;;
+
     load) shift; python -m tests.dispatch_load --url "$API_BASE" "$@" ;;
     *) echo "Unknown profile" >&2; exit 1 ;;
 esac
