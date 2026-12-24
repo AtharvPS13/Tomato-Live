@@ -118,7 +118,12 @@ def bootstrap(conn: Connection) -> None:
         "Refusing a privileged runtime role",
     )
     conn.exec_driver_sql("GRANT USAGE ON SCHEMA public, extensions TO tomato")
-    conn.exec_driver_sql("ALTER ROLE tomato SET search_path = public, extensions, pg_temp")
+    database = conn.scalar(text("SELECT current_database()"))
+    assert database
+    identifier = conn.dialect.identifier_preparer.quote_identifier(database)
+    conn.exec_driver_sql(
+        f"ALTER ROLE tomato IN DATABASE {identifier} SET search_path = public, extensions, pg_temp"
+    )
     # Apply before 0003 and 0009. Never re-grant all tables after their narrow revokes.
     conn.exec_driver_sql("""
         ALTER DEFAULT PRIVILEGES IN SCHEMA public
@@ -126,9 +131,6 @@ def bootstrap(conn: Connection) -> None:
     """)
     conn.exec_driver_sql("""
         ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT USAGE ON SEQUENCES TO tomato
-    """)
-    conn.exec_driver_sql("""
-        ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT EXECUTE ON FUNCTIONS TO tomato
     """)
 
 
@@ -192,24 +194,68 @@ def migrate(target: str, archive: Path) -> None:
         current = context.get_current_revision()
         if current:
             require(current in {r.revision for r in scripts.walk_revisions()}, "Unknown revision")
+        # Revision numbers such as 0001 are not unique to this application.
+        # Never apply schema-wide grants to an unrelated or shared database.
+        relations: set[str] = set(
+            conn.exec_driver_sql("""
+                SELECT relname FROM pg_class
+                WHERE relnamespace='public'::regnamespace AND relkind IN ('r','v','p','m','S','f')
+            """).scalars()
+        )
+        functions: set[str] = set(
+            conn.exec_driver_sql("""
+                SELECT proname FROM pg_proc WHERE pronamespace='public'::regnamespace
+            """).scalars()
+        )
+        if current:
             require(
-                conn.scalar(
+                {"alembic_version", "dispatch_jobs"}
+                <= relations
+                <= {
+                    "alembic_version",
+                    "dispatch_jobs",
+                    "dispatch_jobs_id_seq",
+                    "actors",
+                    "rider_slots",
+                    "orders",
+                    "order_requests",
+                    "order_events",
+                    "offers",
+                    "payment_events",
+                    "rider_locations",
+                    "dispatch_wakeups",
+                    "order_tracking",
+                }
+                and functions
+                <= {
+                    "provision_rider_slots",
+                    "signal_rider_supply",
+                    "nearest_free_slot",
+                    "reserve_dispatch",
+                    "sample_rider_speed",
+                    "travel_minutes",
+                    "signal_tracking",
+                    "screen_rider_fix",
+                    "signal_dispatch",
+                }
+                and conn.scalar(
                     text("""
-                SELECT relowner=current_user::regrole FROM pg_class
-                WHERE oid='public.alembic_version'::regclass
-            """)
+                    SELECT NOT EXISTS (SELECT FROM pg_class
+                        WHERE relnamespace='public'::regnamespace
+                        AND relowner<>current_user::regrole)
+                    AND NOT EXISTS (SELECT FROM pg_proc WHERE pronamespace='public'::regnamespace
+                        AND proowner<>current_user::regrole)
+                    AND to_regrole('tomato') IS NOT NULL
+                """)
                 ),
-                "Run as the migration owner",
+                "Expected only Tomato objects owned by the migration user and an existing login",
             )
         else:
             require(
-                not conn.scalar(
-                    text("""
-                SELECT EXISTS (SELECT FROM pg_class WHERE relnamespace='public'::regnamespace
-                    AND relkind IN ('r','v','p','m','S'))
-            """)
-                ),
-                "Expected an empty public schema or an existing Tomato revision",
+                not relations
+                and not functions
+                and not conn.scalar(text("SELECT to_regrole('tomato')")),
+                "Expected an empty public schema and an unused runtime role",
             )
         backup(settings, archive)
         bootstrap(conn)
@@ -217,7 +263,15 @@ def migrate(target: str, archive: Path) -> None:
         command.upgrade(cfg, "head")
         conn.exec_driver_sql("REVOKE ALL ON public.alembic_version FROM tomato")
         conn.exec_driver_sql("REVOKE EXECUTE ON ALL FUNCTIONS IN SCHEMA public FROM PUBLIC")
-        conn.exec_driver_sql("REVOKE EXECUTE ON FUNCTION provision_rider_slots() FROM tomato")
+        # Older installs may rely on PUBLIC for execution. Keep only the runtime functions.
+        conn.exec_driver_sql("REVOKE EXECUTE ON ALL FUNCTIONS IN SCHEMA public FROM tomato")
+        conn.exec_driver_sql("""
+            GRANT EXECUTE ON FUNCTION
+                public.nearest_free_slot(uuid,integer,uuid[],boolean,timestamptz),
+                public.reserve_dispatch(bigint,integer),
+                public.travel_minutes(geography,geography,geography,boolean,float8)
+            TO tomato
+        """)
         require(context.get_current_revision() == head, "Migration head mismatch")
         require(
             conn.scalar(

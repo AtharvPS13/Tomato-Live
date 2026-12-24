@@ -73,6 +73,16 @@ python -m deploy.migrate --confirm "$target" --backup "$scratch/second.gpg"
 alembic current
 # Fail on a real certificate mismatch for the sync owner client, raw listeners and API.
 if [[ "${1:-smoke}" == smoke ]]; then
+    # A familiar revision in a shared schema must still be rejected before backup or DDL.
+    docker compose exec -T db psql -v ON_ERROR_STOP=1 -U postgres -d tomato \
+        -c 'CREATE TABLE unrelated_data (id int)'
+    if python -m deploy.migrate --confirm "$target" --backup "$scratch/shared.gpg" \
+        2>"$scratch/shared.log"; then exit 1; fi
+    grep -q 'Expected only Tomato objects' "$scratch/shared.log"
+    test ! -e "$scratch/shared.gpg"
+    docker compose exec -T db psql -v ON_ERROR_STOP=1 -U postgres -d tomato \
+        -c 'DROP TABLE unrelated_data'
+    echo "PASS shared schema refused"
     openssl req -new -x509 -nodes -days 1 -newkey rsa:2048 -keyout "$scratch/untrusted.key" \
         -out "$scratch/untrusted.crt" -subj /CN=untrusted 2>/dev/null
     if PGSSLROOTCERT="$scratch/untrusted.crt" python -m deploy.migrate --confirm "$target" \
@@ -180,6 +190,7 @@ PY
 CREATE SCHEMA extensions;
 CREATE EXTENSION postgis SCHEMA extensions;
 GRANT USAGE ON SCHEMA extensions TO tomato;
+ALTER ROLE tomato IN DATABASE restored SET search_path = public, extensions, pg_temp;
 SQL
         gpg --batch --decrypt "$scratch/paid.gpg" | docker compose exec -T db \
             pg_restore --single-transaction --no-owner -U postgres -d restored --schema=public
