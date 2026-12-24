@@ -3,6 +3,9 @@
 Food delivery backend with authenticated orders, signed payment confirmations,
 rider dispatch and live delivery tracking.
 
+The [web client](web/README.md) includes a local sample replay, customer
+tracking, kitchen tickets and a rider simulator. It runs separately from the API.
+
 For the single-container evaluation release, see the
 [deployment guide](deploy/README.md). It covers the separate TLS database,
 disposable qualification runs, monitoring and rollback.
