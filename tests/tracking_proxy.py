@@ -24,7 +24,7 @@ class Frame(NamedTuple):
 
 
 async def frames(response: Response) -> AsyncIterator[Frame]:
-    assert response.status_code == 200
+    assert response.status_code == 200, response.status_code
     assert response.headers["content-type"].startswith("text/event-stream")
     assert "no-store" in response.headers["cache-control"]
     fields: dict[str, str] = {}

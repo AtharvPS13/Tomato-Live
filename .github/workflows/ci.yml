@@ -37,6 +37,21 @@ jobs:
             mypy
             python -m pytest -q -p tests.require_integration
           '
+      - name: Check the isolated release image
+        run: |
+          bash -n deploy/rehearse.sh
+          docker compose run --rm --no-deps -v "$PWD/deploy:/app/deploy:ro" checks sh -ec '
+            ruff format --check deploy
+            ruff check deploy
+            mypy deploy
+          '
+          docker build -f deploy/render/Dockerfile -t tomato-release:ci .
+          docker run --rm --read-only --tmpfs /tmp -e PORT=10000 --entrypoint sh tomato-release:ci -ec '
+            test "$(id -u)" = 10001
+            test -f /app/launch.py && test ! -e /app/.env && test ! -e /app/tests
+            caddy validate --config /app/Caddyfile --adapter caddyfile
+            python -c "import tomato.api, tomato.worker"
+          '
       - name: Verify proxy and worker
         run: |
           curl -fsS --retry 5 --retry-connrefused http://127.0.0.1:8080/health/ready

@@ -1,5 +1,7 @@
 *
 !tomato/
+tomato/*
+!tomato/*.py
 !migrations/
 !tests/
 !pyproject.toml
@@ -7,3 +9,9 @@
 !alembic.ini
 **/__pycache__/
 **/*.pyc
+!deploy/
+deploy/*
+!deploy/render/
+deploy/render/*
+!deploy/render/Caddyfile
+!deploy/render/launch.py

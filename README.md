@@ -3,6 +3,10 @@
 Food delivery backend with authenticated orders, signed payment confirmations,
 rider dispatch and live delivery tracking.
 
+For the single-container evaluation release, see the
+[deployment guide](deploy/README.md). It covers the separate TLS database,
+disposable qualification runs, monitoring and rollback.
+
 ## Run locally
 
 Install Docker with Compose v2. Run this in Bash to generate the database

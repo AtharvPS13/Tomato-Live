@@ -54,11 +54,12 @@ async def login(
         ).one_or_none()
 
     try:
-        await run_in_threadpool(
-            hasher.verify,
-            row.password_hash if row else dummy_hash,
-            data.password.get_secret_value(),
-        )
+        async with request.app.state.login_slots:
+            await run_in_threadpool(
+                hasher.verify,
+                row.password_hash if row else dummy_hash,
+                data.password.get_secret_value(),
+            )
     except VerifyMismatchError as exc:
         raise unauthorized() from exc
     if row is None:

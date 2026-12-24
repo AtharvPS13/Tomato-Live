@@ -1,0 +1,45 @@
+{
+	admin off
+	# Proxy errors can otherwise include token-bearing URLs and signature headers.
+	log default {
+		format filter {
+			wrap json
+			fields {
+				request delete
+				resp_headers delete
+			}
+		}
+	}
+	auto_https off
+	persist_config off
+	grace_period 5s
+	servers {
+		timeouts {
+			read_header 10s
+			read_body 30s
+		}
+	}
+}
+
+:{$PORT} {
+	bind 0.0.0.0
+	@internal path /metrics*
+	respond @internal 404
+	@oversized {
+		path /api/payments/webhook
+		expression `{http.request.header.Content-Length} != "" && int({http.request.header.Content-Length}) > 65536`
+	}
+	respond @oversized 413
+	request_body /api/payments/webhook {
+		max_size 65536
+	}
+
+	reverse_proxy 127.0.0.1:8000 {
+		# No forwarding chain is trusted. Only the direct peer is known.
+		header_up X-Tomato-Client-IP {remote_host}
+		# Caddy flushes text/event-stream immediately and propagates disconnects.
+		transport http {
+			keepalive 2s
+		}
+	}
+}

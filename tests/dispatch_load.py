@@ -62,6 +62,7 @@ async def simulate(fleet: Fleet, burst: bool, support_burst: bool, mixed: bool) 
     extras: list[float] = []
     started = time.monotonic()
     preparation = asyncio.Semaphore(12)
+    first_seen: dict[UUID, float] = {}
     submitted: set[UUID] = set()
     accepted: dict[UUID, UUID] = {}
     delivered: set[UUID] = set()
@@ -147,9 +148,17 @@ async def simulate(fleet: Fleet, burst: bool, support_burst: bool, mixed: bool) 
                 flush=True,
             )
 
+    missed_batches = 0
+
     async def gps() -> None:
+        nonlocal missed_batches
         sequence = 0
+        longest = 0.0
+        worst_lag = 0.0
         while not stop.is_set():
+            scheduled = started + sequence * 5
+            submitted_at = time.monotonic()
+            worst_lag = max(worst_lag, submitted_at - scheduled)
             results = await asyncio.gather(
                 *(
                     fleet.ping(
@@ -170,6 +179,10 @@ async def simulate(fleet: Fleet, burst: bool, support_burst: bool, mixed: bool) 
                 and not (sequence == 0 and r.status_code == 202 and r.json()["revision"] == 1)
             ]
             assert not failed, f"GPS batch {sequence} failed with {failed}"
+            ended = time.monotonic()
+            longest = max(longest, ended - submitted_at)
+            if ended >= scheduled + 5:
+                missed_batches += 1
             sequence += 1
             try:
                 await asyncio.wait_for(
@@ -178,14 +191,21 @@ async def simulate(fleet: Fleet, burst: bool, support_burst: bool, mixed: bool) 
             except TimeoutError:
                 pass
         print(f"{sequence * 100} GPS writes", flush=True)
+        print(
+            f"GPS longest batch {longest:.3f}s, worst launch lag {worst_lag:.3f}s, "
+            f"missed deadlines {missed_batches}",
+            flush=True,
+        )
 
     async def poll(rider: UUID) -> None:
         path = f"/api/riders/{rider}/offers"
         headers = fleet.auth(rider)
         response = await fleet.client.get(path, headers=headers)
         assert response.status_code == 200
+        received = time.time()
         for item in response.json()["offers"]:
             order = UUID(item["order_id"])
+            first_seen.setdefault(order, received)
             reply = await fleet.client.post(f"{path}/{item['offer_id']}/accept", headers=headers)
             if reply.status_code == 409:
                 # The poll and the subsequent POST can straddle a deadline.
@@ -228,7 +248,8 @@ async def simulate(fleet: Fleet, burst: bool, support_burst: bool, mixed: bool) 
 
     async def finish(order: UUID) -> None:
         for stage in ("PICKED_UP", "DELIVERED"):
-            assert (await fleet.move(order, accepted[order], stage)).status_code == 200
+            result = await fleet.move(order, accepted[order], stage)
+            assert result.status_code == 200, f"{stage} HTTP {result.status_code}"
         delivered.add(order)
 
     async def deliveries() -> None:
@@ -300,8 +321,32 @@ async def simulate(fleet: Fleet, burst: bool, support_burst: bool, mixed: bool) 
         )
         if check_routes:
             assert formed, "Route feature was never exercised"
+    # Wall clocks must be synchronized. Keep observer SQL off the HTTP request path.
+    assert first_seen.keys() == delivered
+    async with fleet.db.connect() as conn:
+        observed = (
+            await conn.execute(
+                text("""
+            SELECT percentile_cont(.95) WITHIN GROUP (ORDER BY seen - extract(epoch FROM ready_at))
+              AS rider,
+              percentile_cont(.95) WITHIN GROUP (ORDER BY seen - extract(epoch FROM first))
+              AS visibility
+            FROM unnest(CAST(:ids AS uuid[]), CAST(:times AS float8[])) q(id,seen)
+            JOIN orders o ON o.id=q.id
+            JOIN (SELECT order_id,min(offered_at) AS first FROM offers GROUP BY order_id) x
+              ON x.order_id=o.id
+        """),
+                {"ids": list(first_seen), "times": list(first_seen.values())},
+            )
+        ).one()
+    print(
+        f"Rider HTTP receipt p95 from READY {observed.rider:.3f}s, "
+        f"from first offer {observed.visibility:.3f}s"
+    )
     await audit(fleet, burst=burst)
     assert len(terminals) == 30 and resets == early_closes == 0
+    if not burst:
+        assert missed_batches == 0, "GPS writes did not keep up with the five-second cadence"
 
 
 async def main(url: str, burst: bool, support_burst: bool, mixed: bool) -> None:

@@ -49,6 +49,7 @@ services:
       ENABLE_EVAL: ${ENABLE_EVAL:-false}
       ENABLE_RATE_LIMITS: ${ENABLE_RATE_LIMITS:-false}
       ENABLE_ROUTE_BATCHING: ${ENABLE_ROUTE_BATCHING:-false}
+      WEB_ORIGINS: ${WEB_ORIGINS:-}
       LOGIN_PROXY: proxy
       # Keep the actual socket peer for trusted proxy checks.
       FORWARDED_ALLOW_IPS: ""
@@ -68,6 +69,7 @@ services:
     environment:
       <<: *db
       ENABLE_EVAL: ${ENABLE_EVAL:-false}
+      ENABLE_IDLE_WAKEUPS: ${ENABLE_IDLE_WAKEUPS:-false}
       ENABLE_SURGE_WAKEUPS: ${ENABLE_SURGE_WAKEUPS:-false}
     command: ["python", "-m", "tomato.worker"]
     healthcheck:
