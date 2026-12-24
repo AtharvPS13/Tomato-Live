@@ -148,9 +148,17 @@ async def simulate(fleet: Fleet, burst: bool, support_burst: bool, mixed: bool) 
                 flush=True,
             )
 
+    missed_batches = 0
+
     async def gps() -> None:
+        nonlocal missed_batches
         sequence = 0
+        longest = 0.0
+        worst_lag = 0.0
         while not stop.is_set():
+            scheduled = started + sequence * 5
+            submitted_at = time.monotonic()
+            worst_lag = max(worst_lag, submitted_at - scheduled)
             results = await asyncio.gather(
                 *(
                     fleet.ping(
@@ -171,6 +179,10 @@ async def simulate(fleet: Fleet, burst: bool, support_burst: bool, mixed: bool) 
                 and not (sequence == 0 and r.status_code == 202 and r.json()["revision"] == 1)
             ]
             assert not failed, f"GPS batch {sequence} failed with {failed}"
+            ended = time.monotonic()
+            longest = max(longest, ended - submitted_at)
+            if ended >= scheduled + 5:
+                missed_batches += 1
             sequence += 1
             try:
                 await asyncio.wait_for(
@@ -179,6 +191,11 @@ async def simulate(fleet: Fleet, burst: bool, support_burst: bool, mixed: bool) 
             except TimeoutError:
                 pass
         print(f"{sequence * 100} GPS writes", flush=True)
+        print(
+            f"GPS longest batch {longest:.3f}s, worst launch lag {worst_lag:.3f}s, "
+            f"missed deadlines {missed_batches}",
+            flush=True,
+        )
 
     async def poll(rider: UUID) -> None:
         path = f"/api/riders/{rider}/offers"
@@ -327,6 +344,8 @@ async def simulate(fleet: Fleet, burst: bool, support_burst: bool, mixed: bool) 
     )
     await audit(fleet, burst=burst)
     assert len(terminals) == 30 and resets == early_closes == 0
+    if not burst:
+        assert missed_batches == 0, "GPS writes did not keep up with the five-second cadence"
 
 
 async def main(url: str, burst: bool, support_burst: bool, mixed: bool) -> None:

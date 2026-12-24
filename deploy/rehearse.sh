@@ -161,7 +161,8 @@ export POSTGRES_USER=audit_test POSTGRES_PASSWORD="$AUDIT_PASSWORD"
 
 echo "idle=${ENABLE_IDLE_WAKEUPS:-false} rate=${ENABLE_RATE_LIMITS:-false} route=${ENABLE_ROUTE_BATCHING:-false} surge=${ENABLE_SURGE_WAKEUPS:-false}"
 resources before
-case "${1:-smoke}" in
+profile=${1:-smoke}
+case "$profile" in
     smoke)
         python -m tests.tracking_proxy --url "$API_BASE"
         python -m tests.release_proxy
@@ -208,5 +209,18 @@ SQL
     *) echo "Unknown profile" >&2; exit 1 ;;
 esac
 resources after
+if [[ "$profile" == load ]]; then
+    # The application can recover internally even as rider-visible deadlines slip.
+    docker compose logs release | awk '
+        /Tracking batch .*failed/ {reads++}
+        /Surge wakeup failed/ {fallbacks++}
+        /exited code=/ {restarts++}
+        /listener (failed|disconnected)/ {losses++}
+        END {
+            print "tracking failures",reads+0,"surge fallbacks",fallbacks+0,
+                  "child restarts",restarts+0,"listener failures",losses+0
+            if (reads || restarts || losses) exit 1
+        }'
+fi
 docker compose stop release
 test "$(docker inspect --format '{{.State.ExitCode}}' "$(docker compose ps -aq release)")" = 0
