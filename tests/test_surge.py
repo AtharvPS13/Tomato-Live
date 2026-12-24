@@ -343,6 +343,9 @@ async def test_ordinary_batch_stays_bounded_after_queue_growth(fleet: Fleet) -> 
     orders = [await fleet.ready() for _ in range(3)]
     await waiting(fleet, orders)
     async with fleet.db.begin() as conn:
+        # The managed runtime intentionally puts pg_temp last. Only this
+        # transaction should resolve unqualified names to the private copies.
+        await conn.execute(text("SET LOCAL search_path=pg_temp,public,extensions"))
         # Stale one-row statistics can make a nested loop revisit the locking
         # subquery for each UPDATE target. Only change stats on a private copy.
         await conn.execute(
@@ -373,6 +376,7 @@ async def test_ordinary_batch_stays_bounded_after_queue_growth(fleet: Fleet) -> 
 @pytest.mark.parametrize("fleet", [(21, 1)], indirect=True)
 async def test_signal_batch_stays_bounded_after_queue_growth(fleet: Fleet) -> None:
     async with fleet.db.begin() as conn:
+        await conn.execute(text("SET LOCAL search_path=pg_temp,public,extensions"))
         # Give the DELETE the same one-row estimate as a recently idle queue.
         await conn.execute(
             text("""
