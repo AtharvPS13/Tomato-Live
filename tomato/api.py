@@ -18,6 +18,7 @@ from tomato import (
     catalog,
     evaluation,
     offers,
+    operations,
     orders,
     payments,
     riders,
@@ -119,6 +120,7 @@ def create_app() -> FastAPI:
     app.state.support_limits = Buckets(5) if settings.enable_rate_limits else None
     app.state.support_model = None
     app.state.support_slots = asyncio.Semaphore(4)
+    app.state.operations_lock = asyncio.Lock()
     app.state.engine = engine
     app.state.tracking = TrackingHub(tracking_db, settings)
     app.state.jwt_secret = secret
@@ -138,6 +140,7 @@ def create_app() -> FastAPI:
         offers.router,
         tracking.router,
         support.router,
+        operations.router,
     ):
         app.include_router(router, responses={422: {"model": ErrorResponse}})
     if settings.enable_route_batching:

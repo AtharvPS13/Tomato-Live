@@ -168,6 +168,8 @@ The hook returns actors with IDs and tokens, plus rider capacity. Use the requir
 
 ## Testing and performance
 
+Operators can inspect current supply, slot usage and queue pressure through the [dispatch health API](docs/DISPATCH_HEALTH.md).
+
 [GitHub Actions](https://github.com/AtharvPS13/Tomato-Live/actions) runs linting, type checking, PostGIS integration tests and proxy/worker smoke tests. Web changes also run frontend linting, type checking, unit and browser tests.
 
 Run the backend checks on a clean disposable Compose stack with evaluation disabled. Keep the regular worker active; individual race tests start their own isolated evaluation workers.
