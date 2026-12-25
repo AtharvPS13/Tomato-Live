@@ -51,6 +51,7 @@ async def check_database(engine: AsyncEngine) -> None:
                 "'payment_events'::regclass, 'rider_locations'::regclass, "
                 "'dispatch_wakeups'::regclass, (SELECT basket FROM orders LIMIT 0), "
                 "(SELECT is_demo FROM actors LIMIT 0), (SELECT menu_key FROM actors LIMIT 0), "
+                "(SELECT pickup_kmh FROM rider_locations LIMIT 0), "
                 "'reserve_dispatch(bigint,integer)'::regprocedure, 'order_tracking'::regclass, "
                 "'transition_order(uuid,uuid,text,boolean,text,text)'::regprocedure, "
                 "'resolve_offer(uuid,uuid)'::regprocedure, 'screen_rider_fix()'::regprocedure"

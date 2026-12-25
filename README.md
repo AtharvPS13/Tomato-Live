@@ -11,7 +11,7 @@ For the single-container evaluation release, see the
 disposable qualification runs, monitoring and rollback.
 
 For a [three-window ordering demo](web/README.md#try-the-complete-ordering-demo),
-enable `ENABLE_DEMO_STORE` on a dedicated test instance after migration `0014`.
+enable `ENABLE_DEMO_STORE` on a dedicated test instance after migration `0015`.
 The default is off. Demo customers can confirm their own simulated menu payments
 on screen. Normal accounts continue to require signed payment confirmations.
 
@@ -186,8 +186,8 @@ original freshness deadline. A normal reading near the previous position
 clears the pending jump.
 
 Evaluation riders start at `near`. A rider needs a ping less than 60 seconds
-old and a free slot. Dispatch ranks enabled riders within 3,000 metres of
-the pickup by spherical distance, breaking ties by rider ID.
+old and a free slot. By default, dispatch ranks enabled riders within 3,000
+metres of the pickup by spherical distance, breaking ties by rider ID.
 
 ## Dispatch
 
@@ -207,6 +207,24 @@ Expired or offline pending offers go back to matching. The worker tries other
 eligible riders before starting another round after a five-second cooldown.
 When all slots are busy, orders stay `READY` and retry with backoff.
 
+### Optional pickup time ranking
+
+A nearby rider can take longer to reach the restaurant. For example, a rider
+445 m away moving at 10 km/h has an estimated 200-second approach. A rider
+667 m away at the usual 20 km/h takes about 150 seconds. With pickup time
+ranking enabled, the second rider gets the first offer.
+
+The worker uses recent GPS movement to estimate a slowdown. Two consecutive
+slow samples are required. Missing or old samples use 20 km/h. Faster readings
+give no extra advantage. This estimate has no live road traffic or route data.
+It makes no external calls and adds no location history.
+
+Apply migration `0015`, set `ENABLE_PICKUP_ETA=true` in `.env` and run
+`docker compose up -d --build --wait worker`. To restore nearest-first matching,
+set it to `false` and recreate the worker. The database can stay on `0015`.
+See [the scoring rules](ARCHITECTURE.md#pickup-time-ranking) and
+[the two-rider examples](tests/test_pickup_eta.py).
+
 ### Optional surge-aware retries
 
 Apply migration `0011` when updating the stack. It adds a spatial index on
@@ -216,7 +234,7 @@ and repeat the command to restore pooled wakeups. The index can stay in place.
 
 When riders come online or release slots, the worker advances delayed jobs
 that can reach that capacity. It prioritizes older orders, limited alternatives
-and local demand. First offers still use the nearest eligible rider. To see
+and local demand. The configured rider ranking still applies. To see
 the difference, run the integration suite's `tests/test_surge.py` against a
 disposable database. It compares two distant pickups with one slot each.
 Use the paced and saturation profiles below to check both settings.
@@ -429,6 +447,11 @@ docker compose --profile test build checks
 docker compose run --rm --no-deps -e ENABLE_EVAL -e WEBHOOK_SECRET checks \
   python -m tests.dispatch_load --url http://proxy:8080
 ```
+
+For a mix of approach speeds, export `ENABLE_PICKUP_ETA=true` before starting
+the stack and add `--slow-fleet` to the load command. Half the riders move at
+quarter speed with the same five-second GPS cadence. Compare against a fresh
+stack with the flag off and the same load option.
 
 To measure support traffic alongside the paced profile, add `--support-burst`
 on a fresh stack with no Gemini key. This sends six bursts of 20 questions

@@ -144,15 +144,15 @@ creates the restricted login before applying migrations in one transaction.
 The allowlist in deploy/migrate.py must include every application relation
 and function when adding future migrations. It rejects shared schemas.
 The runtime search path is specific to the database.
-Apply revision `0014` before starting the new API or worker. Readiness checks
-the storefront columns and previous runtime functions. Keep the default
-`ENABLE_DEMO_STORE=false` on regular services. On a dedicated synthetic demo,
+Apply revision `0015` before starting the new API or worker. Readiness checks
+the pickup speed and storefront columns along with the runtime functions.
+Keep the default `ENABLE_DEMO_STORE=false` on regular services. On a dedicated synthetic demo,
 opt in with `ENABLE_DEMO_STORE=true` in the Render API environment. Keep
 `ENABLE_EVAL=false`. Startup creates missing demo accounts and their rider slots.
 Treat the demo as public and shared. Follow the [demo guide](../web/README.md#try-the-complete-ordering-demo).
-Disable the flag and restart before a binary rollback. Keep revision 0014 in place
-to preserve receipts and rider isolation. Rerun with a new backup name to verify no pending
-revision. Existing role passwords are never rotated by this command.
+Disable the flag and restart before a binary rollback. Keep revision 0015 in place
+to preserve receipts, rider isolation and pickup speed samples. Rerun with a
+new backup name to verify no pending revision. Existing role passwords are never rotated by this command.
 Verify login as tomato, `SHOW search_path`, `SELECT postgis_version()`, denial
 of public schema usage to web roles, grants, reservation, LISTEN from another
 session and recovery from a forced disconnect. Test pooler session affinity
@@ -209,6 +209,7 @@ a submitted database.
 | ENABLE_EVAL | Default false. Set true for isolated synthetic judging on both processes |
 | ENABLE_IDLE_WAKEUPS | True in Blueprint after 0012. Default false in local Compose |
 | ENABLE_RATE_LIMITS | False until a verified ingress chain distinguishes independent IPs and rejects spoofing. Current Caddy uses the socket peer only |
+| ENABLE_PICKUP_ETA | Worker only. Default false. Rehearse the paced profile with the flag enabled before rollout. Set false and restart to restore nearest-first matching |
 | ENABLE_ROUTE_BATCHING, ENABLE_SURGE_WAKEUPS | Initially false. Test separately and together before enabling |
 | GEMINI_API_KEY, GEMINI_MODEL | Omit key for tests. Optional API-only secret after free eligibility is verified. Default gemini-3.1-flash-lite |
 

@@ -28,5 +28,6 @@ services:
       - {key: ENABLE_RATE_LIMITS, value: "false"}
       - {key: ENABLE_ROUTE_BATCHING, value: "false"}
       - {key: ENABLE_SURGE_WAKEUPS, value: "false"}
+      - {key: ENABLE_PICKUP_ETA, value: "false"}
       - {key: ENABLE_IDLE_WAKEUPS, value: "true"}
       - {key: GEMINI_MODEL, value: gemini-3.1-flash-lite}
