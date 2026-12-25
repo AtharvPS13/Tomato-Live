@@ -166,7 +166,7 @@ SQL
 owner_password=$POSTGRES_PASSWORD
 export POSTGRES_USER=audit_test POSTGRES_PASSWORD="$AUDIT_PASSWORD"
 
-echo "idle=${ENABLE_IDLE_WAKEUPS:-false} rate=${ENABLE_RATE_LIMITS:-false} route=${ENABLE_ROUTE_BATCHING:-false} surge=${ENABLE_SURGE_WAKEUPS:-false}"
+echo "idle=${ENABLE_IDLE_WAKEUPS:-false} rate=${ENABLE_RATE_LIMITS:-false} route=${ENABLE_ROUTE_BATCHING:-false} surge=${ENABLE_SURGE_WAKEUPS:-false} pickup_eta=${ENABLE_PICKUP_ETA:-false}"
 resources before
 profile=${1:-smoke}
 case "$profile" in

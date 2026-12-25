@@ -174,8 +174,10 @@ async def test_demo_disabled_blocks_existing_sessions(
                 assert response.status_code in (401, 422)
 
 
+@pytest.mark.parametrize("pickup_eta", [False, True])
 async def test_regular_orders_cannot_be_simulated_or_dispatched_to_demo_riders(
     store: AsyncClient,
+    pickup_eta: bool,
 ) -> None:
     engine = create_engine(Settings().database_url, hide_parameters=True)
     customer, shop = uuid4().hex, uuid4().hex
@@ -216,6 +218,8 @@ async def test_regular_orders_cannot_be_simulated_or_dispatched_to_demo_riders(
             if auth is normal:
                 assert (await store.post(path, headers=demo)).status_code == 404
             with engine.begin() as conn:
+                if pickup_eta:
+                    conn.execute(text("SET LOCAL tomato.pickup_eta = 'on'"))
                 selected = conn.scalar(
                     text("""
                 SELECT rider_id FROM nearest_free_slot(

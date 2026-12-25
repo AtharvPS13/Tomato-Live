@@ -67,7 +67,7 @@ def environment(directory: str) -> dict[str, dict[str, str]]:
             "ENABLE_ROUTE_BATCHING ENABLE_RATE_LIMITS ENABLE_DEMO_STORE WEB_ORIGINS"
         )
         | {"LOGIN_PROXY": "127.0.0.1", "WEB_CONCURRENCY": "1"},
-        "worker": backend | select("ENABLE_SURGE_WAKEUPS ENABLE_IDLE_WAKEUPS"),
+        "worker": backend | select("ENABLE_SURGE_WAKEUPS ENABLE_IDLE_WAKEUPS ENABLE_PICKUP_ETA"),
         "proxy": common
         | {
             "PORT": str(port),

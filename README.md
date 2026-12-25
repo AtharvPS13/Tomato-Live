@@ -96,6 +96,10 @@ All items below have implementations in the repository. Optional features are co
 
 The default switches are off. Set the relevant values in `.env` and recreate the affected services. See [configuration](.env.example) and [release qualification](deploy/README.md).
 
+### Additional pickup ranking
+
+Enable `ENABLE_PICKUP_ETA=true` in the worker to rank nearby riders using a conservative estimate of pickup time from recent GPS fixes. Nearest-first remains the default. See the [pickup ranking guide](API_GUIDE.md#optional-pickup-time-ranking) and [load evidence](https://github.com/AtharvPS13/Tomato-Live/pull/33). This uses no live road traffic feed.
+
 ## Run locally
 
 **Requirements:** Docker with Compose v2, Bash, and Node 24.22.3 with npm for the optional web client. From the repository root, create a private environment file on first run.
@@ -156,7 +160,7 @@ The backend exposes OpenAPI at `/docs`. All protected requests use the appropria
 | `POST /api/support/ask` | Ask about an owned order or a delay |
 | `POST /api/eval/actors` | Create synthetic actors when evaluation mode is enabled |
 
-For automated judging, use an isolated synthetic service with `ENABLE_EVAL=true` in both the API and worker. Set the payment webhook secret to the competition's provided test value in the hosting environment. The main dispatch policy uses nearest-rider matching.
+For automated judging, use an isolated synthetic service with `ENABLE_EVAL=true` in both the API and worker. Set the payment webhook secret to the competition's provided test value in the hosting environment. Keep `ENABLE_PICKUP_ETA=false` for the nearest-rider evaluation contract.
 
 ```bash
 curl -X POST http://localhost:8080/api/eval/actors \
