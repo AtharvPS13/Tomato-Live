@@ -317,32 +317,44 @@ At the stated workload, mean order arrival during the paced run is 2.5 orders pe
 
 ### Final load test
 
-[Release rehearsal #23](https://github.com/AtharvPS13/Tomato-Live/actions/runs/51823760359) passed on 25 December 2026. The [job log](https://github.com/AtharvPS13/Tomato-Live/actions/runs/51823760359/job/160216507431) records the resource limits, feature flags and audit output. The [qualification commit](https://github.com/AtharvPS13/Tomato-Live/commit/5b693683210f990c07b97badcddaab16ccb52b77) adds the mixed workload to the [release under test](https://github.com/AtharvPS13/Tomato-Live/commit/32808b5bc969fc3568667633488ed8e3c47a5bf1).
+The [traffic rehearsal](https://github.com/AtharvPS13/Tomato-Live/actions/runs/51829970553) passed on the [tested commit](https://github.com/AtharvPS13/Tomato-Live/commit/79120857f81801aa6d380cc72deeb768e81d9f8d) before PR #42 merged. The [job log](https://github.com/AtharvPS13/Tomato-Live/actions/runs/51829970553/job/160236536037) records resource limits, enabled flags and reservation audits. A fresh database used schema 0016.
 
-The simulator scheduled one order every 400 ms for 120 seconds. It sent a batch of GPS fixes every five seconds for 100 riders with two slots each. Half followed slower trajectories. Each order went through payment, kitchen preparation, an offer, acceptance, pickup and the private handoff API. The last delivery finished at 120.5 seconds.
+The simulator scheduled an order every 400 ms for 120 seconds, with 100 riders, two slots each and GPS updates every five seconds. Half followed slower trajectories. All 300 paid orders completed in 119.9 seconds, including private pin reads and delivery confirmation after pickup.
 
-| Interval | p95 | p99 | Maximum |
-| --- | ---: | ---: | ---: |
-| READY to first stored offer | **99 ms** | 105 ms | 199 ms |
-| READY to rider HTTP receipt | 690 ms | Unrecorded | Unrecorded |
-| First offer to rider HTTP receipt | 600 ms | Unrecorded | Unrecorded |
+| Interval | p95 | p99 | Maximum | At or above 2 s |
+| --- | ---: | ---: | ---: | ---: |
+| READY to first stored offer | **105 ms** | 205 ms | 414 ms | 0 / 300 |
+| READY to rider HTTP receipt | **1.186 s** | 1.704 s | 2.209 s | 2 / 300 |
+| First offer to rider HTTP receipt | 1.100 s | Unrecorded | Unrecorded | Unrecorded |
+| First offer to poll start | 902 ms | Unrecorded | Unrecorded | Unrecorded |
+| Inbox HTTP request | 202 ms | Unrecorded | Unrecorded | Unrecorded |
 
-The two-second gate uses the first row. For each paid, delivered order the audit subtracts `orders.ready_at` from the earliest `offers.offered_at` using the database clock. It checks all 300 deliveries and computes the continuous 95th percentile. Zero orders reached two seconds. Rider receipt includes the simulator's polling interval and the authenticated HTTP read. The simulator uses a read-only database query to identify riders to poll. Percentiles for separate intervals cannot be added.
+Dispatch uses the first row for the two-second gate. The audit subtracts `orders.ready_at` from the earliest `offers.offered_at` using the database clock. Rider receipt includes the simulator's polling wait and authenticated HTTP read. A read-only database query identifies riders to poll. Percentiles of distinct intervals cannot be added.
 
 | Check | Observed result |
 | --- | --- |
-| Reservation history | 300 completed, zero live slots left, zero order or slot overlaps, double assignments, invalid slots, late accepts, unpaid offers or unpaid accepts |
-| GPS and pickup ranking | 2,500 timed writes, longest batch 1.497 s, zero missed deadlines, 50 riders with qualifying speed samples at the final check |
-| Live tracking | 30 of 30 SSE streams reached delivery, zero resets and early closes |
-| Private handoff | 300 confirmed deliveries |
-| Two-order routes | 84 pair checks, 50 distinct suggestions, 101.4 km of modeled savings across suggestions |
-| Support rate limits | Six bursts of 20 requests, 21 successful responses and 99 expected HTTP 429 responses |
-| Admin diagnostics | 12 successful snapshots, zero HTTP failures |
-| Runtime | 194.1 MiB peak container memory, zero out-of-memory kills, process restarts, listener failures or tracking failures |
+| Reservation history | 300 completed; zero live slots, order or slot overlaps, double assignments, invalid slots, late accepts, unpaid offers or unpaid accepts |
+| GPS and fleet traffic | 2,400 timed writes; longest batch 2.397 s; zero missed deadlines; 50 qualified riders and four active slowdown cells at finish |
+| Live tracking | 30 / 30 SSE streams reached delivery; zero resets and early closes |
+| Parcel privacy and handoff | 300 private pin reads after pickup; 300 confirmed deliveries |
+| Two-order routes | 107 pair checks; 78 suggestions; 158.2 km of modeled savings across suggestions |
+| Support rate limits | Six bursts of 20 requests; 21 successful responses and 99 expected HTTP 429 responses |
+| Admin diagnostics | 12 successful snapshots; zero HTTP failures |
+| Runtime | Zero out-of-memory kills, child restarts, listener failures, tracking failures or surge fallbacks |
 
-The API, worker and Caddy shared 0.1 vCPU and 512 MiB. A separate PostgreSQL 17 / PostGIS container used schema 0015. Both idle and surge wakeups were enabled. The run used deterministic support responses with no external Gemini call. Route savings are estimates, and the paced workload does not establish saturation capacity, cold-start time under traffic or hosted Render-to-Supabase latency.
+The API, worker and Caddy shared 0.1 vCPU and 512 MiB. PostgreSQL 17 / PostGIS ran separately. Idle and surge wakeups, rate limits, route batching, GPS pickup ranking, fleet traffic and private delivery confirmation were active. Support used deterministic local responses without Gemini calls. Route savings are estimates. The paced workload does not establish saturation capacity, real traffic accuracy, or hosted Render-to-Supabase latency.
 
-**Reproduce the run.** In [Release rehearsal](https://github.com/AtharvPS13/Tomato-Live/actions/workflows/rehearsal.yml), select the `qualification/final-all-features` branch at `5b69368` and choose `mixed`. That branch runs one all-feature trial. The [pinned runner](https://github.com/AtharvPS13/Tomato-Live/blob/5b693683210f990c07b97badcddaab16ccb52b77/deploy/qualify.sh) and [load driver](https://github.com/AtharvPS13/Tomato-Live/blob/5b693683210f990c07b97badcddaab16ccb52b77/tests/dispatch_load.py) document the exact workload. The default branch's mixed profile runs a different comparison series.
+#### Comparison with earlier releases
+
+| Run | Stored offer p95 | Stored offer p99 | Stored offer max | Rider receipt p95 |
+| --- | ---: | ---: | ---: | ---: |
+| [Pre-traffic qualification](https://github.com/AtharvPS13/Tomato-Live/actions/runs/51823760359), schema 0015 | 99 ms | 105 ms | 199 ms | 690 ms |
+| [Initial traffic trial](https://github.com/AtharvPS13/Tomato-Live/actions/runs/51828909005), schema 0016 | 209 ms | 407 ms | 705 ms | 1.803 s |
+| [Final traffic rehearsal](https://github.com/AtharvPS13/Tomato-Live/actions/runs/51829970553), schema 0016 | 105 ms | 205 ms | 414 ms | 1.186 s |
+
+The initial traffic trial delivered all orders before its final SQL verification failed. The final rehearsal fixed that verification and consolidated rider pin and route authorization with their data reads in one statement each. Against the initial traffic trial, rider receipt p95 improved by 34.2% and stored-offer p95 by 49.8%. The pre-traffic trial did not have the extra private-pin reads or fleet traffic calculations. Each number represents a single run under the stated workload.
+
+**Reproduce the run.** Open [Release rehearsal](https://github.com/AtharvPS13/Tomato-Live/actions/workflows/rehearsal.yml), select the appropriate branch and choose the `traffic` profile. See the [runner](deploy/qualify.sh) and [load driver](tests/dispatch_load.py). All testing uses isolated fixtures.
 
 ### Parcel privacy
 
