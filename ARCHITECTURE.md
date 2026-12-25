@@ -1,15 +1,86 @@
-# Backend layout
+# Tomato Live architecture
 
-The API and worker run the same Python image with different entry points.
-Caddy forwards requests to FastAPI. PostgreSQL owns the job queue, rider slots, orders and offers.
+The HTTP request that marks an order ready commits the state change and a
+dispatch job together. A separate worker reserves a rider slot. Tracking
+clients read committed state, so an interrupted request or a lost notification
+does not decide who owns a delivery.
+
+## Runtime
 
 ```mermaid
-flowchart LR
-    Proxy[Caddy] --> API[FastAPI]
-    API --> DB[(PostgreSQL + PostGIS)]
-    Worker[Queue worker] --> DB
-    Prometheus -->|Scrape| API
+flowchart TD
+    Web["Customer, kitchen and rider clients"] --> Proxy["Caddy"]
+    Sender["Payment sender"] --> Proxy
+    Proxy --> API["FastAPI"]
+    API -->|"Orders, signed events, GPS"| DB[("PostgreSQL 17 + PostGIS")]
+    Worker["Dispatch worker"] -->|"Claim jobs and reserve slots"| DB
+    DB -->|"Committed change hints"| Hub["Tracking hub in the API"]
+    Hub -->|"SSE through Caddy"| Web
+    API -->|"Owned order reads"| Support["Support tools"]
+    Support --> DB
+    Support -.->|"Optional tool selection"| Model["Gemini"]
 ```
+
+The browser is optional. [API contracts and test logins](README.md) cover
+direct testing. [The deployment guide](deploy/README.md) describes how the
+proxy, API and worker share a release container with an external database.
+
+## Data model
+
+```mermaid
+erDiagram
+    actors ||--o{ orders : "customer or kitchen"
+    actors ||--o{ rider_slots : "has capacity"
+    actors ||--o| rider_locations : "latest fix"
+    actors ||--o| dispatch_wakeups : "signals supply"
+    orders ||--o| order_requests : "deduplicates checkout"
+    orders ||--o{ order_events : "records milestones"
+    orders ||--o| payment_events : "has signed receipt"
+    orders ||--o| dispatch_jobs : "queues matching"
+    orders ||--o{ offers : "tries riders"
+    rider_slots ||--o{ offers : "reservation history"
+```
+
+| Record | Key or constraint | Effect |
+| --- | --- | --- |
+| `order_requests` | Customer and idempotency key, input digest, stored response | A matching retry returns the original response. Changed input conflicts. |
+| `orders`, `order_events` | Order ID and increasing event version | Status and payment are separate. The event version is the reconnect cursor. |
+| `payment_events` | Provider event ID | One receipt per event. A signed replay cannot pay a second time. |
+| `dispatch_jobs`, `dispatch_wakeups` | One match job per order, one pending signal per rider | Work survives process loss and repeated availability hints coalesce. |
+| `rider_locations` | Rider ID, revision, server time and indexed geography | A fresh fix replaces the last position. Movement does not append an order event. |
+| `rider_slots`, `offers` | Rider and slot number, with partial unique indexes on live offers | Pending and assigned offers consume capacity. Released attempts remain available for audit. |
+
+## What happens when two riders compete?
+
+1. The kitchen can accept a paid `PLACED` order and mark it `READY`. The
+   [transition function](migrations/versions/0013_order_transition.py) queues matching in the same transaction.
+2. Competing workers skip locked jobs. The winner locks the order, selects a
+   free slot and rechecks eligibility after locking the rider. If the rider
+   moved or the slot changed, the worker retries the selection.
+3. The [offer indexes](migrations/versions/0004_orders.py) enforce one live
+   offer per order and per physical slot. A rider with two slots can hold two
+   orders total, including offers awaiting a response.
+4. Acceptance and expiry take the same locks. If the deadline passes while
+   an acceptance waits, the database clock wins. A late acceptance returns
+   409 and matching tries another eligible rider. A retry of a successful
+   acceptance while assigned returns the same IDs.
+5. Only the assigned rider can move through `PICKED_UP` and `DELIVERED`.
+   Delivery releases the slot. Cancellation before pickup follows the
+   [role rules](README.md#orders) and flags paid orders for reconciliation.
+
+## Design trade-offs
+
+| Choice | Why it fits | Cost and limit |
+| --- | --- | --- |
+| PostgreSQL queue and PostGIS | Matching sees order state, location and slots under one transaction boundary. No separate geo cache needs reconciliation. | GPS writes and matching compete for database resources. Monitor queue age, lock waits and batch latency before scaling out. |
+| Current location per rider | 100 riders sending every five seconds average 20 fixes per second. Batches absorb synchronized bursts and a GiST index narrows the radius search. | No historical route replay. A silent rider leaves the eligible pool after 60 seconds. |
+| SSE with database notifications | Tracking is one-way. A client can resume from its last version and the server can reread missing state. | Open streams consume connections. Slow clients can miss intermediate positions. |
+| Distance-based pickup ranking | Nearest eligible selection needs no network call or routing key. | Straight-line distance cannot account for roads or live congestion. |
+| Capacity reservations | A pending offer already owns a slot, preventing overbooking during concurrent accepts. | A rider who ignores the offer can hold capacity for 30 seconds. When all slots are occupied, new work waits. |
+
+[Race tests](tests/test_dispatch.py) exercise the lock and timeout paths.
+[The load simulator](tests/dispatch_load.py) audits completed reservations
+as well as the final state, so transient overlaps cannot hide behind a clean queue.
 
 ## Startup
 

@@ -1,19 +1,78 @@
 # Tomato Live
 
-Food delivery backend with authenticated orders, signed payment confirmations,
-rider dispatch and live delivery tracking.
+When a kitchen marks a paid order ready, a worker offers it to the nearest eligible rider within 3 km.
 
-The [web client](web/README.md) includes a local sample replay, customer
-menus, quantity controls, order history, live tracking, kitchen orders and rider assignments. It runs separately from the API.
+Each offer holds one delivery slot for 30 seconds, even when multiple workers compete for the same rider.
 
-For the single-container evaluation release, see the
-[deployment guide](deploy/README.md). It covers the separate TLS database,
-disposable qualification runs, monitoring and rollback.
+Customers follow the rider’s position live and can ask about progress or delays using the same order data.
+
+[Run locally](#run-locally) · [Architecture](ARCHITECTURE.md) · [API reference](http://localhost:8080/docs) · [Browser demo](web/README.md#try-the-complete-ordering-demo) · [Deployment](deploy/README.md) · [Load test](#dispatch-load-test)
+
+## Try a delivery
 
 For a [three-window ordering demo](web/README.md#try-the-complete-ordering-demo),
 enable `ENABLE_DEMO_STORE` on a dedicated test instance after migration `0014`.
 The default is off. Demo customers can confirm their own simulated menu payments
 on screen. Normal accounts continue to require signed payment confirmations.
+
+Follow [local setup](#run-locally) with Docker Compose. See [`.env.example`](.env.example) for all settings. Use a disposable database.
+Set `ENABLE_EVAL=false` and `WEB_ORIGINS=http://localhost:5173` in `.env` along
+with the demo flag. Run `docker compose up -d --build --wait`. In another terminal, use
+Node 24 and run `cd web && npm ci && npm run dev`. Open [the web app](http://localhost:5173)
+in three windows. These shared logins work only with the demo flag enabled.
+
+| Window | Username | Password | What to try |
+| --- | --- | --- | --- |
+| Customer | `customer` | `1234` | Order from Tawa House and select **Payment done**. Keep the tracking screen open. |
+| Kitchen | `restaurant` | `1234` | Accept the ticket. Wait until the rider goes online, then mark the order ready. |
+| Rider | `rider` | `1234` | Go online, accept the offer within 30 seconds, confirm pickup and mark delivered. |
+
+The demo simulates payment and rider movement. The [web guide](web/README.md) lists all
+six kitchens and includes an offline replay that demonstrates signal loss.
+
+## Feature status
+
+These entries describe the code in this branch. Runtime switches determine what a deployment exposes.
+
+| Requirement | Implementation | Evidence |
+| --- | --- | --- |
+| M1 · Access | JWT roles, actor ownership, validation and consistent errors | [Auth tests](tests/test_auth.py) |
+| M2 · Orders | Idempotent creation, legal transitions and cancellation | [Order tests](tests/test_orders.py) |
+| M3 · Locations | PostGIS proximity search, jump filtering and a 60-second offline threshold | [Rider tests](tests/test_riders.py) |
+| M4 · Dispatch | Asynchronous matching, 30-second reservations and capacity limits | [Dispatch races](tests/test_dispatch.py) |
+| M5 · Tracking | Server-sent events, reconnects, live position and ETA | [Tracking tests](tests/test_tracking.py) |
+| M6 · Payments | Signed mock events, timestamp checks, amount validation and replay protection | [Payment tests](tests/test_payments.py) |
+| M7 · Support | `get_order_snapshot` and `explain_delay` read the customer's order. Delay codes feed operational counters. | [Support tests](tests/test_support.py) |
+| G1 · Concurrency | Integration tests exercise simultaneous accepts, expiry, lock waits and worker restarts | [Backend CI](.github/workflows/ci.yml) |
+| G2 · Simulator | 100 moving riders and 300 orders over two minutes. The paced run exceeds the 200-order example. | [Simulator](tests/dispatch_load.py) |
+| Bonus · Two drops | Optional guidance for compatible assignments at one kitchen | [Route tests](tests/test_routes.py) |
+| Bonus · Surge | Optional prioritization of waiting jobs using nearby free capacity | [Surge tests](tests/test_surge.py) |
+| Bonus · Limits | Optional login and support throttling with retry hints | [Rate limit tests](tests/test_rate_limits.py) |
+
+### Automated evaluation
+
+Use a separate synthetic database. Set `ENABLE_EVAL=true` for both API and worker,
+keep `ENABLE_DEMO_STORE=false` and set `WEBHOOK_SECRET` to the evaluator's
+specified test value in the hosting environment. Keep it out of the browser
+and source control. Configure [optional features](.env.example) explicitly.
+For the nearest-rider contract, keep distance ranking enabled.
+
+1. Check [readiness](http://localhost:8080/health/ready) and [OpenAPI](http://localhost:8080/docs). Create identities with [`POST /api/eval/actors`](#evaluation-actors). Use each actor's own bearer token.
+2. [Create an order](#orders) with `Idempotency-Key`, sign the payment event and advance the restaurant ticket to `ACCEPTED`, then `READY`. Send rider [location updates](#rider-location) every five seconds.
+3. Poll [`GET /api/riders/{id}/offers`](#dispatch) and accept as the offered rider. Follow [the stream](#live-tracking) during pickup and delivery. Compare [support answers](#order-support) with `GET /api/orders/{id}`.
+4. Run [the integration suite](#development) and [paced and saturation profiles](#dispatch-load-test) on fresh test stacks. Measure READY to first offer separately from time waiting for the rider to accept.
+
+## AI usage log
+
+| Work | Assistance and checks |
+| --- | --- |
+| Planning | I set the feature priorities, the two-second dispatch target and the hosting budget. I used ChatGPT and Gemini to compare dispatch and storage designs, including how to handle overload. |
+| Implementation | Coding assistants helped implement backend handlers, SQL migrations, worker logic and tests. I used AI-generated plans and coding assistance for the web client and deployment setup. |
+| Review | I requested reviews and fixes before merging changes. AI-assisted checks included competing accepts, expired offers, stale GPS, webhook replays and simulated load. The linked tests and GitHub Actions runs show what was exercised. |
+
+The optional Gemini integration in [order support](#order-support) is a runtime
+feature. The API verifies order ownership and builds the answer from current
+records, including when the provider is unavailable.
 
 ## Run locally
 
@@ -27,6 +86,7 @@ test -e .env || (
   echo "POSTGRES_PASSWORD=$(openssl rand -hex 24)" > .env
   echo "POSTGRES_ADMIN_PASSWORD=$(openssl rand -hex 24)" >> .env
   echo "JWT_SECRET=$(openssl rand -hex 32)" >> .env
+  echo "WEBHOOK_SECRET=$(openssl rand -hex 32)" >> .env
 )
 docker compose up --build -d
 docker compose ps
