@@ -115,6 +115,7 @@ async def simulate(
     started = time.monotonic()
     preparation = asyncio.Semaphore(12)
     first_seen: dict[UUID, float] = {}
+    first_request: dict[UUID, float] = {}
     submitted: set[UUID] = set()
     accepted: dict[UUID, UUID] = {}
     delivered: set[UUID] = set()
@@ -272,12 +273,14 @@ async def simulate(
     async def poll(rider: UUID) -> None:
         path = f"/api/riders/{rider}/offers"
         headers = fleet.auth(rider)
+        requested = time.time()
         response = await fleet.client.get(path, headers=headers)
         assert response.status_code == 200
         received = time.time()
         for item in response.json()["offers"]:
             order = UUID(item["order_id"])
             first_seen.setdefault(order, received)
+            first_request.setdefault(order, requested)
             reply = await fleet.client.post(f"{path}/{item['offer_id']}/accept", headers=headers)
             if reply.status_code == 409:
                 # The poll and the subsequent POST can straddle a deadline.
@@ -425,18 +428,36 @@ async def simulate(
             SELECT percentile_cont(.95) WITHIN GROUP (ORDER BY seen - extract(epoch FROM ready_at))
               AS rider,
               percentile_cont(.95) WITHIN GROUP (ORDER BY seen - extract(epoch FROM first))
-              AS visibility
-            FROM unnest(CAST(:ids AS uuid[]), CAST(:times AS float8[])) q(id,seen)
+              AS visibility,
+              percentile_cont(.95) WITHIN GROUP (ORDER BY seen - requested) AS inbox_http,
+              percentile_cont(.95) WITHIN GROUP (ORDER BY requested - extract(epoch FROM first))
+              AS wait_poll,
+              percentile_cont(.99) WITHIN GROUP (ORDER BY seen - extract(epoch FROM ready_at))
+              AS rider_p99,
+              max(seen - extract(epoch FROM ready_at)) AS rider_max,
+              count(*) FILTER (WHERE seen - extract(epoch FROM ready_at) >= 2) AS rider_late
+            FROM unnest(CAST(:ids AS uuid[]), CAST(:times AS float8[]),
+                        CAST(:requests AS float8[])) q(id,seen,requested)
             JOIN orders o ON o.id=q.id
             JOIN (SELECT order_id,min(offered_at) AS first FROM offers GROUP BY order_id) x
               ON x.order_id=o.id
         """),
-                {"ids": list(first_seen), "times": list(first_seen.values())},
+                {
+                    "ids": list(first_seen),
+                    "times": list(first_seen.values()),
+                    "requests": [first_request[order] for order in first_seen],
+                },
             )
         ).one()
     print(
         f"Rider HTTP receipt p95 from READY {observed.rider:.3f}s, "
         f"from first offer {observed.visibility:.3f}s"
+    )
+    print(
+        f"Rider receipt p99={observed.rider_p99:.3f}s, max={observed.rider_max:.3f}s, "
+        f"at or above 2s={observed.rider_late}. "
+        f"First offer to poll start p95={observed.wait_poll:.3f}s, "
+        f"inbox HTTP request p95={observed.inbox_http:.3f}s"
     )
     if handoff:
         print(f"Private delivery confirmations completed={len(delivered)}")

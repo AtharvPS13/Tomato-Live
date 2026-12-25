@@ -2,14 +2,13 @@
 
 from uuid import UUID
 
-from fastapi import APIRouter, Response
+from fastapi import APIRouter, Request, Response
 from pydantic import BaseModel
-from sqlalchemy import text
 
-from tomato.auth import Database
+from tomato.auth import Commands, TokenClaims, unauthorized
 from tomato.errors import ErrorResponse
 from tomato.evaluation import Point
-from tomato.riders import OwnRider
+from tomato.riders import check_rider
 
 router = APIRouter(
     prefix="/api/riders/{rider_id}",
@@ -130,30 +129,37 @@ def tracking_eta(alias: str, enabled: bool, traffic: bool = False) -> tuple[str,
     )
 
 
-READ_ROUTE = text(f"""
-    SELECT first_id, second_id, metres, saved, extra, needs_pickup,
-           ST_Y(pickup::geometry) AS lat, ST_X(pickup::geometry) AS lng
-    FROM ({plan_sql(":rider")}) plan
-""")
+READ_ROUTE = f"""
+    SELECT plan.first_id, plan.second_id, plan.metres, plan.saved, plan.extra, plan.needs_pickup,
+           ST_Y(plan.pickup::geometry) AS lat, ST_X(plan.pickup::geometry) AS lng
+    FROM actors owner
+    LEFT JOIN LATERAL ({plan_sql("owner.id")}) plan ON true
+    WHERE owner.id=%(rider)s AND owner.role='rider' AND owner.enabled
+      AND (NOT owner.is_eval OR %(enable_eval)s)
+"""
 
 
 @router.get("/route")
-async def route(rider: OwnRider, db: Database, response: Response) -> Route:
+async def route(
+    rider_id: UUID, actor: TokenClaims, db: Commands, request: Request, response: Response
+) -> Route:
     """Return the owner's suggested two-drop route, or empty stops for independent orders."""
+    check_rider(rider_id, actor)
     response.headers["Cache-Control"] = "private, no-store"
-    async with db.connect() as conn:
-        row = (await conn.execute(READ_ROUTE, {"rider": rider})).one_or_none()
-    if row is None:
+    rows = await db.query(
+        READ_ROUTE, {"rider": rider_id, "enable_eval": request.app.state.enable_eval}
+    )
+    if not rows:
+        raise unauthorized()
+    row = rows[0]
+    if row["first_id"] is None:
         return Route(stops=[])
     return Route(
-        pickup=Point(lat=row.lat, lng=row.lng) if row.needs_pickup else None,
+        pickup=Point(lat=row["lat"], lng=row["lng"]) if row["needs_pickup"] else None,
         stops=[
-            Stop(order_id=row.first_id, added_minutes=0),
-            Stop(
-                order_id=row.second_id,
-                added_minutes=row.extra,
-            ),
+            Stop(order_id=row["first_id"], added_minutes=0),
+            Stop(order_id=row["second_id"], added_minutes=row["extra"]),
         ],
-        outbound_metres=row.metres,
-        saved_metres=row.saved,
+        outbound_metres=row["metres"],
+        saved_metres=row["saved"],
     )

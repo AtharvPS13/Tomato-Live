@@ -281,3 +281,23 @@ async def test_first_drop_refreshes_second_stream_without_a_milestone(
         assert "id: " not in chunk and "milestone" not in chunk
         assert latest(chunk) == before | {"eta_minutes": before["eta_minutes"] - 1}
         await stream.aclose()
+
+
+@pytest.mark.parametrize("fleet", [(1, 2)], indirect=True)
+async def test_pin_and_route_recheck_live_account_with_active_assignments(fleet: Fleet) -> None:
+    rider = fleet.riders[0]
+    first = await assigned(fleet, 2000)
+    second = await assigned(fleet, 2400)
+    assert (await fleet.move(first, rider, "PICKED_UP")).is_success
+    base = f"/api/riders/{rider}"
+    headers = fleet.auth(rider)
+    path = f"{base}/assignments/{first}/pin"
+    assert (await fleet.client.get(path, headers=headers)).is_success
+    other = await fleet.client.get(f"{base}/assignments/{second}/pin", headers=headers)
+    assert other.status_code == 403
+    assert len((await route(fleet))["stops"]) == 2
+    await fleet.execute("UPDATE actors SET enabled=false WHERE id=:r", r=rider)
+    for url in (path, f"{base}/route"):
+        result = await fleet.client.get(url, headers=headers)
+        assert result.status_code == 401
+        assert "lat" not in result.json() and "stops" not in result.json()

@@ -250,7 +250,8 @@ if [[ "${FINAL_LOAD_ALL:-false}" == true ]]; then
     test "$slow" -gt 0
     if [[ "${ENABLE_FLEET_TRAFFIC:-false}" == true ]]; then
         cells=$(docker compose exec -T db psql -XAtq -v ON_ERROR_STOP=1 -U postgres -d tomato \
-            -c 'SELECT count(*) FROM (SELECT pickup,restaurant_id FROM orders LIMIT 1) o
+            -c 'SET search_path=public,extensions,pg_temp;
+                SELECT count(*) FROM (SELECT pickup,restaurant_id FROM orders LIMIT 1) o
                 CROSS JOIN LATERAL fleet_cells(o.pickup,3000,o.restaurant_id,now()) c')
         echo "Fleet traffic cells with active slowdowns at finish=$cells"
     fi
