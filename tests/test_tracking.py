@@ -13,6 +13,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from tests.fleet import Fleet
 from tomato import dispatch, tracking
 from tomato.config import Settings
+from tomato.db import create_engine
 from tomato.tracking_hub import MAX_REPLAY, Read, TrackingHub
 
 pytestmark = [
@@ -25,9 +26,14 @@ pytestmark = [
 
 @pytest.fixture
 async def hub(fleet: Fleet) -> AsyncIterator[TrackingHub]:
-    hub = TrackingHub(fleet.db, Settings(enable_eval=True))
-    async with hub.running():
-        yield hub
+    settings = Settings(enable_eval=True)
+    engine = create_engine(settings, pool_size=2, tracking=True)
+    hub = TrackingHub(engine, settings)
+    try:
+        async with hub.running():
+            yield hub
+    finally:
+        await engine.dispose()
 
 
 def latest(chunk: str) -> dict[str, Any]:
@@ -95,6 +101,18 @@ async def test_shared_batch_enforces_ownership(fleet: Fleet, hub: TrackingHub) -
             hub._notify(order)
         assert signal.is_set() and len(hub.watchers[order]) == 1
     assert not hub.watchers
+
+
+async def test_tracking_session_limits_survive_checkout_and_reconnect(hub: TrackingHub) -> None:
+    limits = text("""
+        SELECT current_setting('lock_timeout'), current_setting('statement_timeout'),
+               current_setting('transaction_read_only')
+    """)
+    for invalidated in (False, True, False):
+        async with hub.db.connect() as conn:
+            assert (await conn.execute(limits)).one() == ("250ms", "1s", "on")
+            if invalidated:
+                await conn.invalidate()
 
 
 async def test_silent_staleness_and_recovery(

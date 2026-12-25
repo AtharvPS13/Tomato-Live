@@ -143,12 +143,6 @@ class TrackingHub:
         events = REPLAY_EVENTS if cursor is not None and cursor >= 0 else "NULL::jsonb"
         eta, route = tracking_eta("v", self.settings.enable_route_batching)
         async with self.db.connect() as conn:
-            await conn.execute(
-                text("""
-                    SELECT set_config('lock_timeout', '250ms', true),
-                           set_config('statement_timeout', '1s', true)
-                """)
-            )
             result = await conn.execute(
                 text(f"""
                     SELECT q.idx, v.id, v.status, v.payment_status, v.version,

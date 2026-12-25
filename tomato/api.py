@@ -69,7 +69,7 @@ def create_app() -> FastAPI:
     engine = create_engine(settings, pool_size=4)
     commands = CommandPool(settings)
     # The two tracking readers must not queue behind order and GPS writes.
-    tracking_db = create_engine(settings, pool_size=2)
+    tracking_db = create_engine(settings, pool_size=2, tracking=True)
     warmup = asyncio.Lock()
     readers_ready = False
     last_state = ""
