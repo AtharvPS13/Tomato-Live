@@ -237,7 +237,8 @@ release rehearsal workflows use disposable databases.
 | ENABLE_IDLE_WAKEUPS | True in Blueprint after 0012. Default false in local Compose |
 | ENABLE_RATE_LIMITS | False until a verified ingress chain distinguishes independent IPs and rejects spoofing. Current Caddy uses the socket peer only |
 | ENABLE_HANDOFF_CODE | API only. Default false. Enable for the synthetic demo after deploying the matching web client. Keep false on an isolated evaluator. |
-| ENABLE_PICKUP_ETA | Worker only. Default false. Qualify `--slow-fleet` with the flag on before enabling; disable and recreate to restore distance matching. |
+| ENABLE_PICKUP_ETA | Worker only. Default false. Enables individual pickup estimates. Disable both traffic and pickup estimates to restore distance matching. |
+| ENABLE_FLEET_TRAFFIC | API and worker. Default false. Apply 0016 first. This includes pickup estimates. Run the traffic rehearsal before enabling. Disable and restart both processes to restore the previous policy. |
 | ENABLE_ROUTE_BATCHING, ENABLE_SURGE_WAKEUPS | Initially false. Test separately and together before enabling |
 | GEMINI_API_KEY, GEMINI_MODEL | Omit key for tests. Optional API-only secret after free eligibility is verified. Default gemini-3.1-flash-lite |
 

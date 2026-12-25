@@ -11,7 +11,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncConnection
 
-from tomato.auth import Actor, CurrentActor, Database, Role, TokenClaims, unauthorized
+from tomato.auth import Actor, Commands, CurrentActor, Database, Role, TokenClaims, unauthorized
 from tomato.commands import CommandPool
 from tomato.errors import ErrorResponse
 from tomato.evaluation import Point
