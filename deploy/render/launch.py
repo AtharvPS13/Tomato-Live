@@ -64,7 +64,8 @@ def environment(directory: str) -> dict[str, dict[str, str]]:
         "api": backend
         | select(
             "JWT_SECRET WEBHOOK_SECRET WEBHOOK_TOLERANCE_SECONDS GEMINI_API_KEY GEMINI_MODEL "
-            "ENABLE_ROUTE_BATCHING ENABLE_RATE_LIMITS ENABLE_DEMO_STORE WEB_ORIGINS"
+            "ENABLE_ROUTE_BATCHING ENABLE_RATE_LIMITS ENABLE_DEMO_STORE WEB_ORIGINS "
+            "ENABLE_HANDOFF_CODE"
         )
         | {"LOGIN_PROXY": "127.0.0.1", "WEB_CONCURRENCY": "1"},
         "worker": backend | select("ENABLE_SURGE_WAKEUPS ENABLE_IDLE_WAKEUPS"),

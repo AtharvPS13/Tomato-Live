@@ -125,6 +125,7 @@ def create_app() -> FastAPI:
     app.state.enable_eval = settings.enable_eval
     app.state.enable_demo_store = settings.enable_demo_store
     app.state.enable_route_batching = settings.enable_route_batching
+    app.state.enable_handoff_code = settings.enable_handoff_code
     app.state.webhook_secret = settings.webhook_secret
     app.state.webhook_tolerance_seconds = settings.webhook_tolerance_seconds
     install_handlers(app)

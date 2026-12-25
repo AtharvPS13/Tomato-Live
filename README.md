@@ -45,6 +45,8 @@ When food is ready, Tomato Live finds an available rider nearby, reserves a deli
 
 The shared demo uses simulated payments and rider movement. Use only synthetic orders. Regular accounts require verified signed payment events and stronger passwords.
 
+Optional [private delivery confirmation](docs/DELIVERY_CONFIRMATION.md) lets the customer share a handoff code without revealing contact details.
+
 ## Architecture at a glance
 
 ```mermaid

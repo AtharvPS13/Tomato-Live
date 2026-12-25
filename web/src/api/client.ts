@@ -147,8 +147,11 @@ export class Client {
   create(data: Schema['CreateOrder'] | Schema['MenuOrder'], key: string) {
     return this.call<Order>('orders', data, undefined, key)
   }
-  move(id: string, status: Schema['StatusChange']['status'], reason?: string) {
-    return this.call<Order>('orders/' + id + '/status', { status, reason })
+  handoff(id: string, signal?: AbortSignal) {
+    return this.call<{ code: string }>('orders/' + id + '/handoff', undefined, signal)
+  }
+  move(id: string, status: Schema['StatusChange']['status'], reason?: string, handoffCode?: string) {
+    return this.call<Order>('orders/' + id + '/status', { status, reason, handoff_code: handoffCode })
   }
   ask(data: Schema['Question'], signal: AbortSignal) {
     return this.call<Schema['Answer']>('support/ask', data, signal)

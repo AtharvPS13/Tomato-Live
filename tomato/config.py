@@ -20,6 +20,7 @@ class Settings(BaseSettings):
     enable_idle_wakeups: bool = False
     enable_surge_wakeups: bool = False
     enable_rate_limits: bool = False
+    enable_handoff_code: bool = False
     enable_route_batching: bool = False
     web_origins: str = ""
     login_proxy: str | None = None

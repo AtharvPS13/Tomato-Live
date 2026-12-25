@@ -26,6 +26,7 @@ services:
       - {key: WEB_ORIGINS, sync: false}
       - {key: ENABLE_EVAL, value: "false"}
       - {key: ENABLE_RATE_LIMITS, value: "false"}
+      - {key: ENABLE_HANDOFF_CODE, value: "false"}
       - {key: ENABLE_ROUTE_BATCHING, value: "false"}
       - {key: ENABLE_SURGE_WAKEUPS, value: "false"}
       - {key: ENABLE_IDLE_WAKEUPS, value: "true"}
