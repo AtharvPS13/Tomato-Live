@@ -177,6 +177,33 @@ Verify migration revision, ownership, counts, payments, slot history and
 private tracking before considering any data recovery. Do not overwrite
 a submitted database.
 
+### Apply revision 0014 in GitHub Actions
+
+Use this workflow for the already-initialized Tomato Live database at `0013`.
+In the private repository, open **Settings → Secrets and variables → Actions →
+New repository secret**. Add the following five secrets.
+
+| Repository secret | Value and source |
+| --- | --- |
+| `TOMATO_DB_TARGET` | In Supabase **Connect → Session pooler**, use the Parameters view to copy the owner username and host. Enter `postgres.<project-ref>@<session-pooler-host>:5432/postgres` with your actual values. Use just the target shown in this format. |
+| `TOMATO_DB_OWNER_PASSWORD` | The existing Supabase database owner password from the initial migration. Supabase does not display it again. Enter the raw password from your password manager. |
+| `TOMATO_DB_CA_PEM` | The full CA certificate from Supabase **Database → Settings → SSL Configuration**, including the `BEGIN CERTIFICATE` and `END CERTIFICATE` lines. You can reuse the `database-ca.crt` from the initial migration. |
+| `TOMATO_BACKUP_GPG_PUBLIC_KEY` | The ASCII-armored public key used for your first backup. In Kleopatra, select your certificate and choose **Export**, or run `gpg --armor --export FULL_FINGERPRINT`. Paste the whole `PGP PUBLIC KEY BLOCK`. Keep the private key on your trusted machine. |
+| `TOMATO_BACKUP_GPG_FINGERPRINT` | The same full primary fingerprint used for the first backup. Copy it from your certificate details or `gpg --list-secret-keys --fingerprint`. |
+
+Once the workflow is on `main`, open **Actions → Migrate Tomato Live to 0014 →
+Run workflow**. Choose `main`, then type the same owner target from Supabase.
+The workflow requires `0013`, verifies the connection and recipient, and uploads
+an encrypted pre-migration dump before applying `0014`. Download the
+`tomato-before-0014` artifact from the run summary. GitHub retains it for seven
+days. Keep the downloaded encrypted dump and your recovery key. Look for
+`0014 (head)` in the last step. Remove the temporary owner password secret after
+the run and proceed to the Render API release separately.
+
+This job uses a standard Linux runner with a 12-minute timeout. Use your
+included GitHub Actions minutes and keep paid overages disabled. The existing
+release rehearsal workflows use disposable databases.
+
 ## Manual promotion
 
 1. Check no payment method, paid plan, automatic overage, extra instance
