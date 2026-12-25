@@ -20,7 +20,7 @@ concurrency:
 jobs:
   rehearsal:
     runs-on: ubuntu-24.04
-    timeout-minutes: ${{ inputs.profile == 'smoke' && 15 || inputs.profile == 'paced' && 45 || inputs.profile == 'saturation' && 30 || inputs.profile == 'mixed' && 105 || 80 }}
+    timeout-minutes: ${{ inputs.profile == 'smoke' && 15 || inputs.profile == 'paced' && 45 || inputs.profile == 'saturation' && 30 || inputs.profile == 'mixed' && 20 || 80 }}
     defaults:
       run:
         shell: bash

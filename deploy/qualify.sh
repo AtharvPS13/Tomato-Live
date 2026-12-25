@@ -19,14 +19,11 @@ case "${1:-smoke}" in
         done
         ;;
     mixed)
-        for i in 1 2 3; do
-            echo "Control vs combined $i of 3"
-            mixed false false false
-            mixed true true true
-        done
-        mixed true false false
-        mixed false true false
-        mixed false false true
+        # Qualification branch only: one fully enabled 100-rider/300-order run.
+        echo "Final mixed load: all optional backend features enabled"
+        FINAL_LOAD_ALL=true ENABLE_RATE_LIMITS=true ENABLE_ROUTE_BATCHING=true \
+            ENABLE_SURGE_WAKEUPS=true ENABLE_PICKUP_ETA=true ENABLE_HANDOFF_CODE=true \
+            bash deploy/rehearse.sh load --mixed --support-burst --slow-fleet
         ;;
     saturation)
         ENABLE_RATE_LIMITS=false ENABLE_ROUTE_BATCHING=false ENABLE_SURGE_WAKEUPS=false \
