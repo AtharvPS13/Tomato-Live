@@ -105,6 +105,7 @@ The default switches are off. Set the relevant values in `.env` and recreate the
 
 | Feature | Configuration | Implementation |
 | --- | --- | --- |
+| Fleet traffic for matching and ETA | `ENABLE_FLEET_TRAFFIC=true` (worker and API), schema 0016 | [How slowdowns affect delivery](ARCHITECTURE.md#fleet-traffic) · [Traffic tests](tests/test_fleet_traffic.py). Uses recent fleet motion, including simulated GPS in the demo. |
 | GPS-based pickup-time ranking | `ENABLE_PICKUP_ETA=true` (worker), schema 0015 | [Pickup ranking guide](API_GUIDE.md#optional-pickup-time-ranking), [qualification evidence](https://github.com/AtharvPS13/Tomato-Live/pull/33). Estimates approach time from recent reliable GPS fixes, not live traffic. |
 | Private delivery confirmation | `ENABLE_HANDOFF_CODE=true` (API) | [Customer/rider walkthrough](docs/DELIVERY_CONFIRMATION.md), [integration tests](tests/test_handoff.py). Only the customer sees an order-specific code after pickup. |
 | Dispatch health | Admin bearer token | [Operator API](docs/DISPATCH_HEALTH.md), [integration tests](tests/test_operations.py). Scope-isolated counters for online supply, reservations and queue pressure. |
@@ -173,7 +174,7 @@ The backend exposes OpenAPI at `/docs`. All protected requests use the appropria
 | `POST /api/support/ask` | Ask about an owned order or a delay |
 | `POST /api/eval/actors` | Create synthetic actors when evaluation mode is enabled |
 
-For automated judging, use an isolated synthetic service with `ENABLE_EVAL=true` in both the API and worker. Set the payment webhook secret to the competition's provided test value in the hosting environment. Keep `ENABLE_PICKUP_ETA=false` and `ENABLE_HANDOFF_CODE=false` for the original nearest-rider and delivery-transition evaluation contract.
+For automated judging, use an isolated synthetic service with `ENABLE_EVAL=true` in both the API and worker. Set the payment webhook secret to the competition's provided test value in the hosting environment. Keep `ENABLE_FLEET_TRAFFIC=false`, `ENABLE_PICKUP_ETA=false` and `ENABLE_HANDOFF_CODE=false` for the original nearest-rider and delivery-transition evaluation contract.
 
 ```bash
 curl -X POST http://localhost:8080/api/eval/actors \

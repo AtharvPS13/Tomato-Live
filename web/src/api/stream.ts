@@ -20,6 +20,7 @@ function valid(s: Snapshot, id: string) {
     (s.location_received_at === null || stamp(s.location_received_at)) &&
     (s.location_revision === null || positive(s.location_revision)) &&
     (s.eta_minutes === null || positive(s.eta_minutes)) &&
+    (s.traffic_adjusted === undefined || typeof s.traffic_adjusted === 'boolean') &&
     (s.eta_reason === null || typeof s.eta_reason === 'string') &&
     (p === null ||
       (!!p &&

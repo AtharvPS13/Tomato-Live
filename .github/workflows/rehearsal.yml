@@ -1,6 +1,10 @@
 name: Release rehearsal
 
 on:
+  pull_request:
+    paths:
+      - 'migrations/versions/0016_fleet_traffic.py'
+      - 'tests/test_fleet_traffic.py'
   workflow_dispatch:
     inputs:
       profile:
@@ -8,24 +12,24 @@ on:
         type: choice
         required: true
         default: smoke
-        options: [smoke, paced, mixed, saturation, quiet-idle, quiet-polling]
+        options: [smoke, paced, mixed, traffic, saturation, quiet-idle, quiet-polling]
 
 permissions:
   contents: read
 
 concurrency:
-  group: release-rehearsal-${{ inputs.profile }}
+  group: release-rehearsal-${{ github.event.pull_request.number || inputs.profile }}
   cancel-in-progress: false
 
 jobs:
   rehearsal:
     runs-on: ubuntu-24.04
-    timeout-minutes: ${{ inputs.profile == 'smoke' && 15 || inputs.profile == 'paced' && 45 || inputs.profile == 'saturation' && 30 || inputs.profile == 'mixed' && 105 || 80 }}
+    timeout-minutes: ${{ github.event_name == 'pull_request' && 20 || inputs.profile == 'traffic' && 20 || inputs.profile == 'smoke' && 15 || inputs.profile == 'paced' && 45 || inputs.profile == 'saturation' && 30 || inputs.profile == 'mixed' && 105 || 80 }}
     defaults:
       run:
         shell: bash
     env:
-      PROFILE: ${{ inputs.profile }}
+      PROFILE: ${{ inputs.profile || 'traffic' }}
       ENABLE_IDLE_WAKEUPS: "true"
       ENABLE_RATE_LIMITS: "false"
       ENABLE_ROUTE_BATCHING: "true"

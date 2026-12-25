@@ -56,7 +56,7 @@ def environment(directory: str) -> dict[str, dict[str, str]]:
         common
         | select(
             "POSTGRES_HOST POSTGRES_USER POSTGRES_PASSWORD POSTGRES_DB POSTGRES_PORT "
-            "PGSSLMODE PGSSLROOTCERT ENABLE_EVAL"
+            "PGSSLMODE PGSSLROOTCERT ENABLE_EVAL ENABLE_FLEET_TRAFFIC"
         )
         | {"WORKER_HEARTBEAT": f"{directory}/progress"}
     )

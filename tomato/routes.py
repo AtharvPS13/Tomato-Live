@@ -2,14 +2,13 @@
 
 from uuid import UUID
 
-from fastapi import APIRouter, Response
+from fastapi import APIRouter, Request, Response
 from pydantic import BaseModel
-from sqlalchemy import text
 
-from tomato.auth import Database
+from tomato.auth import Commands, TokenClaims, unauthorized
 from tomato.errors import ErrorResponse
 from tomato.evaluation import Point
-from tomato.riders import OwnRider
+from tomato.riders import check_rider
 
 router = APIRouter(
     prefix="/api/riders/{rider_id}",
@@ -78,10 +77,14 @@ def plan_sql(rider: str) -> str:
 # Keep the original view and its query plan when disabled. The optional
 # lateral read shares the snapshot of the tracking batch or support read.
 # Only the customer's own scalar ETA leaves this join.
-def tracking_eta(alias: str, enabled: bool) -> tuple[str, str]:
-    if not enabled:
-        return f"{alias}.eta_minutes", ""
-    join = f"""
+def tracking_eta(alias: str, enabled: bool, traffic: bool = False) -> tuple[str, str]:
+    base = f"{alias}.eta_minutes"
+    target = "CASE WHEN o.status='PICKED_UP' THEN o.dropoff ELSE o.pickup END"
+    join = ""
+    if enabled:
+        base = f"coalesce(route.minutes, {base})"
+        target = f"coalesce(route.next_pin, {target})"
+        join = f"""
         LEFT JOIN LATERAL (
             SELECT CASE WHEN {alias}.id=p.first_id THEN
                 travel_minutes(p.pickup,p.first_pin,l.position,NOT p.needs_pickup,l.speed_kmh)
@@ -90,40 +93,73 @@ def tracking_eta(alias: str, enabled: bool) -> tuple[str, str]:
                      THEN ST_Distance(l.position,p.pickup,false) + p.direct
                      ELSE ST_Distance(l.position,p.first_pin,false) END)
                 * 1.25 * 60 / (1000 * coalesce(l.speed_kmh,20)))::integer
-            END AS minutes
+            END AS minutes, CASE WHEN p.needs_pickup THEN p.pickup ELSE p.first_pin END AS next_pin
             FROM ({plan_sql(f"{alias}.rider_id")}) p
             JOIN rider_locations l ON l.rider_id={alias}.rider_id
             WHERE {alias}.rider_id IS NOT NULL AND NOT {alias}.stale
               AND {alias}.id IN (p.first_id,p.second_id)
         ) route ON true
     """
-    return f"coalesce(route.minutes, {alias}.eta_minutes) AS eta_minutes", join
+    if not traffic:
+        return f"{base} AS eta_minutes", join
+
+    # Adjust only the approach to the next stop. Keep the route's detour,
+    # handoff and remaining legs, and never count a rider's own slowdown twice.
+    join += f"""
+        LEFT JOIN LATERAL (
+            SELECT round((
+                fleet_seconds(d.metres,l.speed_kmh,c.kmh)
+                - d.metres * 4.5 / coalesce(l.speed_kmh,20)
+            ) / 60)::integer AS extra
+            FROM orders o JOIN rider_locations l ON l.rider_id={alias}.rider_id
+            CROSS JOIN LATERAL fleet_cells(
+                l.position,0,l.rider_id,statement_timestamp()
+            ) c
+            CROSS JOIN LATERAL (
+                SELECT ST_Distance(l.position,{target},false) AS metres
+            ) d
+            WHERE o.id={alias}.id AND NOT {alias}.stale
+              AND c.cell=ST_GeoHash(l.position::geometry,6)
+        ) traffic ON true
+    """
+    return (
+        f"{base} + coalesce(traffic.extra,0) AS eta_minutes, "
+        "coalesce(traffic.extra>0,false) AS traffic_adjusted",
+        join,
+    )
 
 
-READ_ROUTE = text(f"""
-    SELECT first_id, second_id, metres, saved, extra, needs_pickup,
-           ST_Y(pickup::geometry) AS lat, ST_X(pickup::geometry) AS lng
-    FROM ({plan_sql(":rider")}) plan
-""")
+READ_ROUTE = f"""
+    SELECT plan.first_id, plan.second_id, plan.metres, plan.saved, plan.extra, plan.needs_pickup,
+           ST_Y(plan.pickup::geometry) AS lat, ST_X(plan.pickup::geometry) AS lng
+    FROM actors owner
+    LEFT JOIN LATERAL ({plan_sql("owner.id")}) plan ON true
+    WHERE owner.id=%(rider)s AND owner.role='rider' AND owner.enabled
+      AND (NOT owner.is_eval OR %(enable_eval)s)
+"""
 
 
 @router.get("/route")
-async def route(rider: OwnRider, db: Database, response: Response) -> Route:
+async def route(
+    rider_id: UUID, actor: TokenClaims, db: Commands, request: Request, response: Response
+) -> Route:
     """Return the owner's suggested two-drop route, or empty stops for independent orders."""
+    check_rider(rider_id, actor)
     response.headers["Cache-Control"] = "private, no-store"
-    async with db.connect() as conn:
-        row = (await conn.execute(READ_ROUTE, {"rider": rider})).one_or_none()
-    if row is None:
+    rows = await db.query(
+        READ_ROUTE, {"rider": rider_id, "enable_eval": request.app.state.enable_eval}
+    )
+    if not rows:
+        raise unauthorized()
+    row = rows[0]
+    if row["first_id"] is None:
         return Route(stops=[])
     return Route(
-        pickup=Point(lat=row.lat, lng=row.lng) if row.needs_pickup else None,
+        pickup=Point(lat=row["lat"], lng=row["lng"]) if row["needs_pickup"] else None,
         stops=[
-            Stop(order_id=row.first_id, added_minutes=0),
-            Stop(
-                order_id=row.second_id,
-                added_minutes=row.extra,
-            ),
+            Stop(order_id=row["first_id"], added_minutes=0),
+            Stop(order_id=row["second_id"], added_minutes=row["extra"]),
         ],
-        outbound_metres=row.metres,
-        saved_metres=row.saved,
+        outbound_metres=row["metres"],
+        saved_metres=row["saved"],
     )

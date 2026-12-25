@@ -171,6 +171,22 @@ With `ENABLE_PICKUP_ETA=true`, for distance d in metres the baseline is d × 4.5
 
 See [0015_pickup_eta.py](migrations/versions/0015_pickup_eta.py) and [ranking tests](tests/test_pickup_eta.py).
 
+### Fleet traffic
+
+A rider with a new GPS track may already be in slow traffic. The fleet policy uses nearby riders to estimate this delay. It requires [migration 0016](migrations/versions/0016_fleet_traffic.py) and `ENABLE_FLEET_TRAFFIC=true` on both API and worker. It includes the individual pickup-time policy and takes precedence over its toggle.
+
+| Step | Decision |
+| --- | --- |
+| Observe | Use one trusted fix per enabled rider, under 30 seconds old. Ignore unresolved jumps and separate evaluation, demo and regular fleets. |
+| Aggregate | Group fixes by six-character geohash. Require four riders with sustained slow movement and a strict majority of fresh riders in that cell. Unknown and normal movement count at 20 km/h in the median. |
+| Rank | Use the slower of individual and cell speed for up to the first 600 m, then individual speed. Preserve the 15-second margin, capacity, radius, retry priority and locked recheck. |
+| Update arrival | Tracking and support add the same rounded delay for the approach to the next stop. Existing detours and dwell times remain intact. The display explains a positive adjustment. |
+| Fall back | A sparse or expired cell adds zero delay. Individual pickup ranking still applies. Stale rider GPS hides ETA. |
+
+A rider 1.11 km away at 20 km/h has a baseline of about 250 seconds. A local median of 10 km/h adds 135 seconds over the first 600 m. After the 15-second margin the score is about 370 seconds. A rider 1.50 km away in clear conditions scores about 338 seconds and gets the offer first.
+
+The worker computes cell speeds once per ranking pass from current PostGIS rows. No new network calls or GPS history are needed. The live ETA can change while the saved assignment target stays fixed. Cell boundaries, travel direction and road closures limit this estimate. The web demo uses simulated movement.
+
 ### Why double assignment is prevented
 
 | Guard | Protection |

@@ -28,7 +28,7 @@ from tomato import (
 )
 from tomato.commands import CommandPool
 from tomato.config import Settings
-from tomato.db import check_database, create_engine
+from tomato.db import check_database, check_traffic_schema, create_engine
 from tomato.errors import ErrorResponse, install_handlers
 from tomato.progress import healthy
 from tomato.rate_limits import Buckets
@@ -127,6 +127,7 @@ def create_app() -> FastAPI:
     app.state.enable_eval = settings.enable_eval
     app.state.enable_demo_store = settings.enable_demo_store
     app.state.enable_route_batching = settings.enable_route_batching
+    app.state.enable_fleet_traffic = settings.enable_fleet_traffic
     app.state.enable_handoff_code = settings.enable_handoff_code
     app.state.webhook_secret = settings.webhook_secret
     app.state.webhook_tolerance_seconds = settings.webhook_tolerance_seconds
@@ -162,6 +163,8 @@ def create_app() -> FastAPI:
         try:
             async with asyncio.timeout(5):
                 await check_database(engine)
+                if settings.enable_fleet_traffic:
+                    await check_traffic_schema(engine)
                 # Avoid charging a cold connection to the first tracking deadline.
                 async with warmup:
                     if not readers_ready:

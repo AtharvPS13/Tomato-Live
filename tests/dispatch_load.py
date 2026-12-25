@@ -3,6 +3,7 @@
 import argparse
 import asyncio
 import math
+import os
 import time
 from dataclasses import replace
 from uuid import UUID
@@ -13,6 +14,7 @@ from sqlalchemy import text
 from tests.fleet import Fleet
 from tests.reservations import audit_reservations
 from tests.tracking_proxy import frames
+from tomato.auth import Actor, Role, issue_token
 from tomato.config import Settings
 from tomato.db import create_engine
 
@@ -28,7 +30,8 @@ async def audit(fleet: Fleet, *, burst: bool) -> None:
                 extract(epoch FROM max(ready_at)-min(placed_at)) AS ready_span,
                 percentile_cont(0.95) WITHIN GROUP (ORDER BY latency) AS p95_seconds,
                 percentile_cont(0.99) WITHIN GROUP (ORDER BY latency) AS p99_seconds,
-                max(latency) AS longest_wait
+                max(latency) AS longest_wait,
+                count(*) FILTER (WHERE latency >= 2) AS at_or_above_two
             FROM (
                 SELECT o.id, o.placed_at, o.ready_at,
                     extract(epoch FROM min(f.offered_at)-o.ready_at) AS latency
@@ -44,20 +47,31 @@ async def audit(fleet: Fleet, *, burst: bool) -> None:
         print(f"Creation span {stats.creation_span:.2f}s, all READY in {stats.ready_span:.2f}s")
         print(
             f"Delivered {stats.delivered}, p95 READY to first offer {stats.p95_seconds:.3f}s, "
-            f"p99 {stats.p99_seconds:.3f}s, max {stats.longest_wait:.3f}s"
+            f"p99 {stats.p99_seconds:.3f}s, max {stats.longest_wait:.3f}s, "
+            f"orders at or above 2s={stats.at_or_above_two}"
         )
         if not burst:
             assert stats.p95_seconds < 2, "Dispatch p95 reached the 2 second limit"
 
 
 async def simulate(
-    fleet: Fleet, burst: bool, support_burst: bool, mixed: bool, slow_fleet: bool
+    fleet: Fleet,
+    burst: bool,
+    support_burst: bool,
+    mixed: bool,
+    slow_fleet: bool,
+    handoff: bool,
+    admin_headers: dict[str, str] | None,
 ) -> None:
     check_routes = (
         mixed
         and "/api/riders/{rider_id}/route"
         in (await fleet.client.get("/openapi.json")).json()["paths"]
     )
+
+    all_features = os.environ.get("FINAL_LOAD_ALL") == "true"
+    if all_features:
+        assert check_routes and handoff and admin_headers is not None
 
     def angle(i: int, step: int) -> float:
         # Quarter pace on alternate trajectories produces sustained slow samples.
@@ -101,6 +115,7 @@ async def simulate(
     started = time.monotonic()
     preparation = asyncio.Semaphore(12)
     first_seen: dict[UUID, float] = {}
+    first_request: dict[UUID, float] = {}
     submitted: set[UUID] = set()
     accepted: dict[UUID, UUID] = {}
     delivered: set[UUID] = set()
@@ -135,6 +150,32 @@ async def simulate(
         if order not in terminals:
             early_closes += 1
 
+    admin_samples = 0
+    admin_failures: list[int] = []
+
+    async def admin_health() -> None:
+        nonlocal admin_samples
+        assert admin_headers is not None
+        while not stop.is_set():
+            response = await observers.get(
+                "/api/admin/dispatch-health?scope=evaluation", headers=admin_headers
+            )
+            if response.status_code == 200:
+                data = response.json()
+                assert data["scope"] == "evaluation"
+                assert data["enabled_riders"] == 100 and data["total_slots"] == 200
+                assert data["online_riders"] + data["offline_riders"] == 100
+                assert data["occupied_slots"] == data["pending_offers"] + data["assigned_offers"]
+                assert 0 <= data["available_online_slots"] <= data["online_slots"] <= 200
+                assert data["due_jobs"] <= data["queued_jobs"]
+                admin_samples += 1
+            else:
+                admin_failures.append(response.status_code)
+            try:
+                await asyncio.wait_for(stop.wait(), 10)
+            except TimeoutError:
+                pass
+
     async def flood(order: UUID) -> None:
         async def ask() -> int:
             response = await observers.post(
@@ -159,6 +200,8 @@ async def simulate(
 
         codes = await asyncio.gather(*(ask() for _ in range(20)))
         print(f"Support burst: 200={codes.count(200)} 429={codes.count(429)}", flush=True)
+        if all_features:
+            assert 429 in codes, "Support rate limit was not exercised"
 
     async def place(team: Fleet, i: int) -> UUID:
         if not mixed:
@@ -230,12 +273,14 @@ async def simulate(
     async def poll(rider: UUID) -> None:
         path = f"/api/riders/{rider}/offers"
         headers = fleet.auth(rider)
+        requested = time.time()
         response = await fleet.client.get(path, headers=headers)
         assert response.status_code == 200
         received = time.time()
         for item in response.json()["offers"]:
             order = UUID(item["order_id"])
             first_seen.setdefault(order, received)
+            first_request.setdefault(order, requested)
             reply = await fleet.client.post(f"{path}/{item['offer_id']}/accept", headers=headers)
             if reply.status_code == 409:
                 # The poll and the subsequent POST can straddle a deadline.
@@ -266,6 +311,8 @@ async def simulate(
         if not plan["stops"]:
             return
         first, second = plan["stops"]
+        if all_features:
+            assert all("delivery" not in stop for stop in plan["stops"])
         pair = UUID(first["order_id"]), UUID(second["order_id"])
         assert set(pair) == active and plan["pickup"]
         if pair in formed:
@@ -277,9 +324,28 @@ async def simulate(
         extras.extend([first["added_minutes"], second["added_minutes"]])
 
     async def finish(order: UUID) -> None:
-        for stage in ("PICKED_UP", "DELIVERED"):
-            result = await fleet.move(order, accepted[order], stage)
-            assert result.status_code == 200, f"{stage} HTTP {result.status_code}"
+        result = await fleet.move(order, accepted[order], "PICKED_UP")
+        assert result.status_code == 200, f"PICKED_UP HTTP {result.status_code}"
+        if all_features:
+            rider = accepted[order]
+            pin = await fleet.client.get(
+                f"/api/riders/{rider}/assignments/{order}/pin", headers=fleet.auth(rider)
+            )
+            assert pin.status_code == 200, f"Private pin HTTP {pin.status_code}"
+            assert set(pin.json()) == {"lat", "lng"}
+            assert pin.headers["cache-control"] == "private, no-store"
+        extra: dict[str, str] = {}
+        if handoff:
+            response = await fleet.client.get(
+                f"/api/orders/{order}/handoff", headers=fleet.auth(fleet.customer)
+            )
+            assert response.status_code == 200, f"Handoff HTTP {response.status_code}"
+            assert response.headers["cache-control"] == "private, no-store"
+            code: str = response.json()["code"]
+            assert len(code) == 10 and all(c in "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567" for c in code)
+            extra["handoff_code"] = code
+        result = await fleet.move(order, accepted[order], "DELIVERED", **extra)
+        assert result.status_code == 200, f"DELIVERED HTTP {result.status_code}"
         delivered.add(order)
 
     async def deliveries() -> None:
@@ -338,6 +404,8 @@ async def simulate(
         customer = replace(fleet, client=buyer)
         group.create_task(gps())
         group.create_task(deliveries())
+        if admin_headers is not None:
+            group.create_task(admin_health())
         for i in range(300):
             group.create_task(orders(i))
     assert submitted == ready == delivered == accepted.keys()
@@ -360,20 +428,46 @@ async def simulate(
             SELECT percentile_cont(.95) WITHIN GROUP (ORDER BY seen - extract(epoch FROM ready_at))
               AS rider,
               percentile_cont(.95) WITHIN GROUP (ORDER BY seen - extract(epoch FROM first))
-              AS visibility
-            FROM unnest(CAST(:ids AS uuid[]), CAST(:times AS float8[])) q(id,seen)
+              AS visibility,
+              percentile_cont(.95) WITHIN GROUP (ORDER BY seen - requested) AS inbox_http,
+              percentile_cont(.95) WITHIN GROUP (ORDER BY requested - extract(epoch FROM first))
+              AS wait_poll,
+              percentile_cont(.99) WITHIN GROUP (ORDER BY seen - extract(epoch FROM ready_at))
+              AS rider_p99,
+              max(seen - extract(epoch FROM ready_at)) AS rider_max,
+              count(*) FILTER (WHERE seen - extract(epoch FROM ready_at) >= 2) AS rider_late
+            FROM unnest(CAST(:ids AS uuid[]), CAST(:times AS float8[]),
+                        CAST(:requests AS float8[])) q(id,seen,requested)
             JOIN orders o ON o.id=q.id
             JOIN (SELECT order_id,min(offered_at) AS first FROM offers GROUP BY order_id) x
               ON x.order_id=o.id
         """),
-                {"ids": list(first_seen), "times": list(first_seen.values())},
+                {
+                    "ids": list(first_seen),
+                    "times": list(first_seen.values()),
+                    "requests": [first_request[order] for order in first_seen],
+                },
             )
         ).one()
     print(
         f"Rider HTTP receipt p95 from READY {observed.rider:.3f}s, "
         f"from first offer {observed.visibility:.3f}s"
     )
+    print(
+        f"Rider receipt p99={observed.rider_p99:.3f}s, max={observed.rider_max:.3f}s, "
+        f"at or above 2s={observed.rider_late}. "
+        f"First offer to poll start p95={observed.wait_poll:.3f}s, "
+        f"inbox HTTP request p95={observed.inbox_http:.3f}s"
+    )
+    if handoff:
+        print(f"Private delivery confirmations completed={len(delivered)}")
+    if all_features:
+        print(f"Private pin reads after pickup={len(delivered)}")
+    if admin_headers is not None:
+        print(f"Admin snapshots successful={admin_samples}, HTTP failures={admin_failures}")
     await audit(fleet, burst=burst)
+    if admin_headers is not None:
+        assert admin_samples > 0 and not admin_failures, "Admin snapshot errors under load"
     assert len(terminals) == 30 and resets == early_closes == 0
     if not burst:
         assert missed_batches == 0, "GPS writes did not keep up with the five-second cadence"
@@ -383,10 +477,23 @@ async def main(url: str, burst: bool, support_burst: bool, mixed: bool, slow_fle
     settings = Settings()
     if not settings.enable_eval or not settings.webhook_secret:
         raise RuntimeError("Set ENABLE_EVAL=true and WEBHOOK_SECRET on the disposable stack")
+    admin_id = os.environ.get("LOAD_TEST_ADMIN_ID")
+    admin_headers: dict[str, str] | None = None
+    if admin_id is not None:
+        assert settings.jwt_secret is not None
+        admin_token = issue_token(Actor(id=UUID(admin_id), role=Role.ADMIN), settings.jwt_secret)
+        admin_headers = {"Authorization": f"Bearer {admin_token}"}
     db = create_engine(settings)
     try:
         async with db.connect() as conn:
-            if await conn.scalar(text("SELECT EXISTS(SELECT 1 FROM actors)")):
+            if admin_id is None:
+                dirty = await conn.scalar(text("SELECT EXISTS(SELECT 1 FROM actors)"))
+            else:
+                dirty = await conn.scalar(
+                    text("SELECT EXISTS(SELECT 1 FROM actors WHERE id<>:admin)"),
+                    {"admin": UUID(admin_id)},
+                )
+            if dirty:
                 raise RuntimeError("Use a fresh evaluation database")
         async with AsyncClient(
             base_url=url,
@@ -416,7 +523,15 @@ async def main(url: str, burst: bool, support_burst: bool, mixed: bool, slow_fle
                 tokens,
             )
             assert len(fleet.riders) == 100
-            await simulate(fleet, burst, support_burst, mixed, slow_fleet)
+            await simulate(
+                fleet,
+                burst,
+                support_burst,
+                mixed,
+                slow_fleet,
+                settings.enable_handoff_code,
+                admin_headers,
+            )
     finally:
         await db.dispose()
 

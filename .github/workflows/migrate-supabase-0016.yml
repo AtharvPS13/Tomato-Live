@@ -1,0 +1,122 @@
+name: Migrate Tomato Live to 0016
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: "Confirm owner@session-pooler-host:5432/postgres (no password)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tomato-live-database-migration
+  cancel-in-progress: false
+
+jobs:
+  migrate:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      PGSSLMODE: verify-full
+      POSTGRES_DB: postgres
+      POSTGRES_PORT: "5432"
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.12"
+      - name: Install the pinned migration tools
+        run: |
+          set -euo pipefail
+          tools_dir=$(mktemp -d "$RUNNER_TEMP/tomato-tools.XXXXXXXX")
+          uv_image=$(awk '/^COPY --from=ghcr.io\/astral-sh\/uv:/ {sub("--from=","",$2); print $2}' deploy/render/Dockerfile)
+          uv_container=$(docker create "$uv_image" /bin/true)
+          docker cp "$uv_container:/uv" "$tools_dir/uv"
+          docker rm "$uv_container"
+          db_container=$(docker create postgis/postgis@sha256:c4c424f996dad4a871e94ec161c8cebe9721e7654d5cef36a3d2b0b94be5d30a /bin/true)
+          docker cp "$db_container:/usr/lib/postgresql/17/bin/pg_dump" "$tools_dir/pg_dump"
+          docker rm "$db_container"
+          "$tools_dir/pg_dump" --version | grep -E 'PostgreSQL\) 17\.'
+          "$tools_dir/uv" sync --locked --no-dev --python "$(command -v python)"
+          printf '%s\n' "$tools_dir" >> "$GITHUB_PATH"
+      - name: Verify the target and prepare the backup recipient
+        env:
+          CONFIRMED_TARGET: ${{ inputs.target }}
+          TOMATO_DB_TARGET: ${{ secrets.TOMATO_DB_TARGET }}
+          TOMATO_DB_CA_PEM: ${{ secrets.TOMATO_DB_CA_PEM }}
+          TOMATO_BACKUP_GPG_PUBLIC_KEY: ${{ secrets.TOMATO_BACKUP_GPG_PUBLIC_KEY }}
+          TOMATO_BACKUP_GPG_FINGERPRINT: ${{ secrets.TOMATO_BACKUP_GPG_FINGERPRINT }}
+        run: |
+          set -euo pipefail
+          umask 077
+          pattern='^(postgres\.[a-z0-9]{20})@(aws-[0-9]+-[a-z0-9-]+\.pooler\.supabase\.com):5432/postgres$'
+          if [[ "$CONFIRMED_TARGET" != "$TOMATO_DB_TARGET" || ! "$TOMATO_DB_TARGET" =~ $pattern ]]; then
+            echo "::error::Enter the saved Supabase session-pooler owner target without a password."
+            exit 1
+          fi
+          db_owner=${BASH_REMATCH[1]}
+          db_host=${BASH_REMATCH[2]}
+          work_dir=$(mktemp -d "$RUNNER_TEMP/tomato-migration.XXXXXXXX")
+          keyring="$work_dir/gpg"
+          mkdir -m 700 "$keyring"
+          printf '%s\n' "$TOMATO_DB_CA_PEM" > "$work_dir/database-ca.crt"
+          if ! openssl x509 -in "$work_dir/database-ca.crt" -noout; then
+            echo "::error::TOMATO_DB_CA_PEM must contain the Supabase CA in PEM format."
+            exit 1
+          fi
+          if [[ "$TOMATO_BACKUP_GPG_PUBLIC_KEY" != '-----BEGIN PGP PUBLIC KEY BLOCK-----'* ||
+                "$TOMATO_BACKUP_GPG_PUBLIC_KEY" == *'PRIVATE KEY BLOCK'* ]]; then
+            echo "::error::Paste an ASCII-armored GPG public key."
+            exit 1
+          fi
+          if ! printf '%s\n' "$TOMATO_BACKUP_GPG_PUBLIC_KEY" |
+               gpg --homedir "$keyring" --batch --quiet --import > /dev/null 2>&1; then
+            echo "::error::Could not import the GPG public key."
+            exit 1
+          fi
+          fingerprint=$(printf '%s' "$TOMATO_BACKUP_GPG_FINGERPRINT" | tr -d '[:space:]' | tr '[:lower:]' '[:upper:]')
+          primary=$(gpg --homedir "$keyring" --batch --with-colons --fingerprint --list-keys |
+            awk -F: '$1=="pub" {print_fpr=1} $1=="fpr" && print_fpr {print $10; print_fpr=0}')
+          secret_keys=$(gpg --homedir "$keyring" --batch --with-colons --list-secret-keys |
+            awk -F: '$1=="sec" {print $5}')
+          if [[ ! "$fingerprint" =~ ^([0-9A-F]{40}|[0-9A-F]{64})$ ||
+                "$primary" != "$fingerprint" || -n "$secret_keys" ]]; then
+            echo "::error::Provide one public key and its matching full primary fingerprint."
+            exit 1
+          fi
+          {
+            printf 'POSTGRES_USER=%s\nPOSTGRES_HOST=%s\n' "$db_owner" "$db_host"
+            printf 'PGSSLROOTCERT=%s\nGNUPGHOME=%s\n' "$work_dir/database-ca.crt" "$keyring"
+            printf 'BACKUP_FINGERPRINT=%s\nTOMATO_MIGRATION_DIR=%s\n' "$fingerprint" "$work_dir"
+          } >> "$GITHUB_ENV"
+      - name: Take an encrypted backup without changing the database
+        env:
+          POSTGRES_PASSWORD: ${{ secrets.TOMATO_DB_OWNER_PASSWORD }}
+          CONFIRMED_TARGET: ${{ inputs.target }}
+        run: |
+          uv run --locked --no-dev python -m deploy.migrate \
+            --confirm "$CONFIRMED_TARGET" --expect-current 0015 --expect-head 0016 \
+            --backup-only --backup "$TOMATO_MIGRATION_DIR/before-0016.dump.gpg"
+      - name: Upload the encrypted backup before applying 0016
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: tomato-before-0016-${{ github.run_attempt }}
+          path: ${{ env.TOMATO_MIGRATION_DIR }}/before-0016.dump.gpg
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+      - name: Apply and verify 0016
+        env:
+          POSTGRES_PASSWORD: ${{ secrets.TOMATO_DB_OWNER_PASSWORD }}
+          CONFIRMED_TARGET: ${{ inputs.target }}
+        run: |
+          uv run --locked --no-dev python -m deploy.migrate \
+            --confirm "$CONFIRMED_TARGET" --expect-current 0015 --expect-head 0016 \
+            --backup "$TOMATO_MIGRATION_DIR/migration-transaction.dump.gpg"
+          uv run --locked --no-dev alembic current

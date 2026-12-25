@@ -214,7 +214,9 @@ export function Heading({
               <strong key={estimate}>
                 {estimate} <span>min</span>
               </strong>
-              <span>Estimated arrival</span>
+              <span>
+                {ticket.snapshot?.traffic_adjusted ? 'Slower nearby traffic' : 'Estimated arrival'}
+              </span>
             </>
           )}
         </div>

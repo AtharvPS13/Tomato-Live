@@ -11,7 +11,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncConnection
 
-from tomato.auth import Actor, CurrentActor, Database, Role, TokenClaims, unauthorized
+from tomato.auth import Actor, Commands, CurrentActor, Database, Role, TokenClaims, unauthorized
 from tomato.commands import CommandPool
 from tomato.errors import ErrorResponse
 from tomato.evaluation import Point
@@ -204,25 +204,31 @@ async def assignments(rider: OwnRider, db: Database, response: Response) -> list
 
 
 @router.get("/assignments/{order_id}/pin")
-async def delivery_pin(order_id: UUID, rider: OwnRider, db: Database, response: Response) -> Point:
+async def delivery_pin(
+    order_id: UUID,
+    rider_id: UUID,
+    actor: TokenClaims,
+    db: Commands,
+    request: Request,
+    response: Response,
+) -> Point:
     """Return the fixed checkout point only during this rider's delivery leg."""
+    check_rider(rider_id, actor)
     response.headers["Cache-Control"] = "private, no-store"
-    async with db.connect() as conn:
-        row = (
-            (
-                await conn.execute(
-                    text("""
-                SELECT ST_Y(o.dropoff::geometry) AS lat, ST_X(o.dropoff::geometry) AS lng
-                FROM offers f JOIN orders o ON o.id=f.order_id
-                WHERE f.order_id=:order AND f.rider_id=:rider AND f.state='ASSIGNED'
-                    AND o.status='PICKED_UP'
-            """),
-                    {"order": order_id, "rider": rider},
-                )
-            )
-            .mappings()
-            .one_or_none()
-        )
-    if row is None:
+    # Check the live account and its reservation in one statement snapshot.
+    rows = await db.query(
+        """
+        SELECT ST_Y(o.dropoff::geometry) AS lat, ST_X(o.dropoff::geometry) AS lng
+        FROM actors a
+        LEFT JOIN offers f ON f.rider_id=a.id AND f.order_id=%(order)s AND f.state='ASSIGNED'
+        LEFT JOIN orders o ON o.id=f.order_id AND o.status='PICKED_UP'
+        WHERE a.id=%(rider)s AND a.role='rider' AND a.enabled
+          AND (NOT a.is_eval OR %(enable_eval)s)
+        """,
+        {"order": order_id, "rider": rider_id, "enable_eval": request.app.state.enable_eval},
+    )
+    if not rows:
+        raise unauthorized()
+    if rows[0]["lat"] is None:
         raise HTTPException(403, "Access denied")
-    return Point.model_validate(dict(row))
+    return Point.model_validate(rows[0])

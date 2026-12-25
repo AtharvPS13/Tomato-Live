@@ -152,6 +152,15 @@ for arg in (b"tomato.worker", b"tomato.api:create_app", b"caddy"):
     assert sum(arg in args for args in children) == 1
 PYCODE
 docker compose exec -T release python -m tomato.worker --check
+# Optional fixture for the authenticated operations endpoint. This is a fresh,
+# isolated database; the generated JWT and fixture never reach the hosted service.
+if [[ "${FINAL_LOAD_ALL:-false}" == true ]]; then
+    export LOAD_TEST_ADMIN_ID
+    LOAD_TEST_ADMIN_ID=$(docker compose exec -T db psql -XAtq -v ON_ERROR_STOP=1 \
+        -U postgres -d tomato -c "INSERT INTO actors(role,username,password_hash)
+          VALUES ('admin','qualification-admin','unused') RETURNING id")
+    test -n "$LOAD_TEST_ADMIN_ID"
+fi
 # Issue a private read-only login only on this disposable database.
 export AUDIT_PASSWORD
 AUDIT_PASSWORD=$(openssl rand -hex 24)
@@ -166,7 +175,7 @@ SQL
 owner_password=$POSTGRES_PASSWORD
 export POSTGRES_USER=audit_test POSTGRES_PASSWORD="$AUDIT_PASSWORD"
 
-echo "idle=${ENABLE_IDLE_WAKEUPS:-false} rate=${ENABLE_RATE_LIMITS:-false} route=${ENABLE_ROUTE_BATCHING:-false} surge=${ENABLE_SURGE_WAKEUPS:-false} pickup_eta=${ENABLE_PICKUP_ETA:-false}"
+echo "idle=${ENABLE_IDLE_WAKEUPS:-false} rate=${ENABLE_RATE_LIMITS:-false} route=${ENABLE_ROUTE_BATCHING:-false} surge=${ENABLE_SURGE_WAKEUPS:-false} pickup_eta=${ENABLE_PICKUP_ETA:-false} handoff=${ENABLE_HANDOFF_CODE:-false} traffic=${ENABLE_FLEET_TRAFFIC:-false}"
 resources before
 profile=${1:-smoke}
 case "$profile" in
@@ -234,6 +243,19 @@ SQL
     *) echo "Unknown profile" >&2; exit 1 ;;
 esac
 resources after
+if [[ "${FINAL_LOAD_ALL:-false}" == true ]]; then
+    slow=$(docker compose exec -T db psql -XAtq -v ON_ERROR_STOP=1 -U postgres -d tomato \
+        -c 'SELECT count(*) FROM rider_locations WHERE pickup_kmh IS NOT NULL')
+    echo "GPS pickup-time qualified riders=$slow"
+    test "$slow" -gt 0
+    if [[ "${ENABLE_FLEET_TRAFFIC:-false}" == true ]]; then
+        cells=$(docker compose exec -T db psql -XAtq -v ON_ERROR_STOP=1 -U postgres -d tomato \
+            -c 'SET search_path=public,extensions,pg_temp;
+                SELECT count(*) FROM (SELECT pickup,restaurant_id FROM orders LIMIT 1) o
+                CROSS JOIN LATERAL fleet_cells(o.pickup,3000,o.restaurant_id,now()) c')
+        echo "Fleet traffic cells with active slowdowns at finish=$cells"
+    fi
+fi
 if [[ "$profile" == load || "$profile" == quiet ]]; then
     # The application can recover internally even as rider-visible deadlines slip.
     docker compose logs release | awk '

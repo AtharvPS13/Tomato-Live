@@ -141,7 +141,9 @@ class TrackingHub:
         # branch, since PostgreSQL takes locks on all referenced relations.
         cursor = batch[0].cursor
         events = REPLAY_EVENTS if cursor is not None and cursor >= 0 else "NULL::jsonb"
-        eta, route = tracking_eta("v", self.settings.enable_route_batching)
+        eta, route = tracking_eta(
+            "v", self.settings.enable_route_batching, self.settings.enable_fleet_traffic
+        )
         async with self.db.connect() as conn:
             result = await conn.execute(
                 text(f"""

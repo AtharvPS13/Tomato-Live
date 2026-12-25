@@ -18,6 +18,11 @@ case "${1:-smoke}" in
             bash deploy/rehearse.sh load
         done
         ;;
+    traffic)
+        FINAL_LOAD_ALL=true ENABLE_RATE_LIMITS=true ENABLE_ROUTE_BATCHING=true \
+            ENABLE_SURGE_WAKEUPS=true ENABLE_PICKUP_ETA=true ENABLE_HANDOFF_CODE=true \
+            ENABLE_FLEET_TRAFFIC=true bash deploy/rehearse.sh load --mixed --support-burst --slow-fleet
+        ;;
     mixed)
         for i in 1 2 3; do
             echo "Control vs combined $i of 3"
