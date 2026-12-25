@@ -225,4 +225,4 @@ async def delivery_pin(order_id: UUID, rider: OwnRider, db: Database, response: 
         )
     if row is None:
         raise HTTPException(403, "Access denied")
-    return Point.model_validate(row)
+    return Point.model_validate(dict(row))
