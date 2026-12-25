@@ -15,7 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 from tomato import dispatch
 from tomato.config import Settings
-from tomato.db import create_engine
+from tomato.db import check_traffic_schema, create_engine
 from tomato.idle import Activity
 from tomato.progress import Progress
 
@@ -73,6 +73,7 @@ async def run(
     enable_eval: bool = False,
     enable_surge_wakeups: bool = False,
     enable_pickup_eta: bool = False,
+    enable_fleet_traffic: bool = False,
     heartbeat: Path | None = None,
     idle: Settings | None = None,
 ) -> None:
@@ -82,7 +83,10 @@ async def run(
 
     async def match() -> float:
         claimed = await dispatch.match_once(
-            engine, enable_eval=enable_eval, enable_pickup_eta=enable_pickup_eta
+            engine,
+            enable_eval=enable_eval,
+            enable_pickup_eta=enable_pickup_eta,
+            enable_fleet_traffic=enable_fleet_traffic,
         )
         return 0 if claimed else 0.1
 
@@ -142,6 +146,8 @@ async def main(check: bool) -> None:
     settings = Settings()
     engine = create_engine(settings, pool_size=4)
     try:
+        if settings.enable_fleet_traffic:
+            await check_traffic_schema(engine)
         if check:
             await check_worker(engine)
         else:
@@ -151,6 +157,7 @@ async def main(check: bool) -> None:
                     enable_eval=settings.enable_eval,
                     enable_surge_wakeups=settings.enable_surge_wakeups,
                     enable_pickup_eta=settings.enable_pickup_eta,
+                    enable_fleet_traffic=settings.enable_fleet_traffic,
                     heartbeat=settings.worker_heartbeat,
                     idle=settings if settings.enable_idle_wakeups else None,
                 )

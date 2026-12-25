@@ -245,6 +245,9 @@ def migrate(
                     "provision_rider_slots",
                     "signal_rider_supply",
                     "nearest_free_slot",
+                    "baseline_free_slot",
+                    "fleet_cells",
+                    "fleet_seconds",
                     "reserve_dispatch",
                     "sample_rider_speed",
                     "travel_minutes",
@@ -287,6 +290,9 @@ def migrate(
         conn.exec_driver_sql("""
             GRANT EXECUTE ON FUNCTION
                 public.nearest_free_slot(uuid,integer,uuid[],boolean,timestamptz),
+                public.baseline_free_slot(uuid,integer,uuid[],boolean,timestamptz),
+                public.fleet_cells(geography,integer,uuid,timestamptz),
+                public.fleet_seconds(float8,float8,float8),
                 public.reserve_dispatch(bigint,integer),
                 public.resolve_offer(uuid,uuid),
                 public.transition_order(uuid,uuid,text,boolean,text,text),

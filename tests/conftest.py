@@ -21,6 +21,7 @@ def auth_settings(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("ENABLE_RATE_LIMITS", "false")
     monkeypatch.setenv("ENABLE_HANDOFF_CODE", "false")
     monkeypatch.setenv("ENABLE_ROUTE_BATCHING", "false")
+    monkeypatch.setenv("ENABLE_FLEET_TRAFFIC", "false")
     monkeypatch.setenv("GEMINI_API_KEY", "")
 
 

@@ -183,6 +183,10 @@ READ_SQL = """
 READ = text(READ_SQL.format(eta="t.eta_minutes", route=""))
 _route_eta, _route_join = tracking_eta("t", True)
 ROUTE_READ = text(READ_SQL.format(eta=_route_eta, route=_route_join))
+_traffic_eta, _traffic_join = tracking_eta("t", False, traffic=True)
+TRAFFIC_READ = text(READ_SQL.format(eta=_traffic_eta, route=_traffic_join))
+_combined_eta, _combined_join = tracking_eta("t", True, traffic=True)
+COMBINED_READ = text(READ_SQL.format(eta=_combined_eta, route=_combined_join))
 
 
 async def consult(model: Gemini, tool: str, read: Callable[[], Awaitable[RowMapping]]) -> bool:
@@ -217,7 +221,11 @@ async def ask(
             raise unauthorized()
         async with db.connect() as conn:
             result = await conn.execute(
-                ROUTE_READ if request.app.state.enable_route_batching else READ,
+                (
+                    (COMBINED_READ if request.app.state.enable_route_batching else TRAFFIC_READ)
+                    if request.app.state.enable_fleet_traffic
+                    else (ROUTE_READ if request.app.state.enable_route_batching else READ)
+                ),
                 {
                     "actor": actor.id,
                     "role": actor.role.value,

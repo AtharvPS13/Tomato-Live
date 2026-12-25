@@ -1,7 +1,7 @@
 import { it, expect, vi, afterEach } from 'vitest'
 import { cleanup, render, screen, fireEvent, act } from '@testing-library/react'
-import { Sample } from '../src/sample/Sample'
-import { Help } from '../src/features/customer/Tracking'
+import { Sample, replay } from '../src/sample/Sample'
+import { Heading, Help } from '../src/features/customer/Tracking'
 import { RequestError, type Schema } from '../src/api/client'
 afterEach(() => {
   cleanup()
@@ -65,4 +65,14 @@ it('respects the support retry time and clears the warning when the cooldown end
   act(() => vi.advanceTimersByTime(500))
   expect(button.disabled).toBe(false)
   expect(screen.queryByRole('alert')).toBeNull()
+})
+
+it('explains a traffic adjustment only while its estimate is fresh', () => {
+  const ticket = replay(30)
+  const snapshot = { ...ticket.snapshot!, traffic_adjusted: true }
+  const now = Date.parse(snapshot.location_received_at!) - ticket.offset
+  const { rerender } = render(<Heading ticket={{ ...ticket, snapshot }} now={now} />)
+  expect(screen.getByText('Slower nearby traffic')).toBeTruthy()
+  rerender(<Heading ticket={{ ...ticket, snapshot }} now={now + 90000} />)
+  expect(screen.queryByText('Slower nearby traffic')).toBeNull()
 })

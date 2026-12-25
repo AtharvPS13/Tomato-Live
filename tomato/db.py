@@ -41,6 +41,17 @@ def configure_tracking_session(conn: DBAPIConnection, _: ConnectionPoolEntry) ->
         cursor.close()
 
 
+async def check_traffic_schema(engine: AsyncEngine) -> None:
+    # Prevent older schemas from silently falling back to distance-only matching.
+    async with engine.connect() as conn:
+        await conn.execute(
+            text("""
+            SELECT 'fleet_cells(geography,integer,uuid,timestamptz)'::regprocedure,
+                   'fleet_seconds(float8,float8,float8)'::regprocedure
+        """)
+        )
+
+
 async def check_database(engine: AsyncEngine) -> None:
     async with engine.connect() as conn:
         await conn.execute(

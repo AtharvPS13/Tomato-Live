@@ -176,6 +176,12 @@ It makes no external calls and adds no location history.
 Apply migration `0015`, set `ENABLE_PICKUP_ETA=true` in `.env` and run
 `docker compose up -d --build --wait worker`. To restore nearest-first matching,
 set it to `false` and recreate the worker. The database can stay on `0015`.
+For shared slowdowns apply schema 0016 and enable `ENABLE_FLEET_TRAFFIC=true`
+on the API and worker. This includes individual pickup-time scoring. Tracking
+adds `traffic_adjusted: true` only when the estimate increases. Support
+reads the same ETA. No peer ID, cell or position is exposed. Select the
+`traffic` profile in Release rehearsal for a disposable Actions benchmark.
+
 See [the scoring rules](ARCHITECTURE.md#pickup-time-ranking) and
 [the two-rider examples](tests/test_pickup_eta.py).
 

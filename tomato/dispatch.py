@@ -13,7 +13,9 @@ from tomato.reservations import PICKUP_RADIUS_M, resolve
 logger = logging.getLogger(__name__)
 
 
-async def limits(conn: AsyncConnection, *, enable_pickup_eta: bool = False) -> None:
+async def limits(
+    conn: AsyncConnection, *, enable_pickup_eta: bool = False, enable_fleet_traffic: bool = False
+) -> None:
     # Keep the policy local to this transaction, including the post-lock recheck.
     await conn.execute(
         text("""
@@ -21,7 +23,7 @@ async def limits(conn: AsyncConnection, *, enable_pickup_eta: bool = False) -> N
                set_config('statement_timeout','2s',true),
                set_config('tomato.pickup_eta',:pickup_eta,true)
     """),
-        {"pickup_eta": "on" if enable_pickup_eta else "off"},
+        {"pickup_eta": "fleet" if enable_fleet_traffic else "on" if enable_pickup_eta else "off"},
     )
 
 
@@ -50,10 +52,16 @@ async def reserve(conn: AsyncConnection, job: RowMapping) -> None:
 
 
 async def match_once(
-    engine: AsyncEngine, *, enable_eval: bool, enable_pickup_eta: bool = False
+    engine: AsyncEngine,
+    *,
+    enable_eval: bool,
+    enable_pickup_eta: bool = False,
+    enable_fleet_traffic: bool = False,
 ) -> bool:
     async with engine.begin() as conn:
-        await limits(conn, enable_pickup_eta=enable_pickup_eta)
+        await limits(
+            conn, enable_pickup_eta=enable_pickup_eta, enable_fleet_traffic=enable_fleet_traffic
+        )
         result = await conn.execute(
             text("""
                 SELECT j.id, j.attempts, j.supply_waits

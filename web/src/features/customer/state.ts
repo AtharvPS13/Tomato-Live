@@ -9,6 +9,7 @@ export type Snapshot = Omit<Order, 'total' | 'id'> & {
   location_received_at: string | null
   gps_stale: boolean
   eta_minutes: number | null
+  traffic_adjusted?: boolean
   eta_reason: string | null
 }
 export type Milestone = { version: number; kind: string; occurred_at: string }

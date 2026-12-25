@@ -144,13 +144,13 @@ creates the restricted login before applying migrations in one transaction.
 The allowlist in deploy/migrate.py must include every application relation
 and function when adding future migrations. It rejects shared schemas.
 The runtime search path is specific to the database.
-Apply revision `0015` before starting the new API or worker. Readiness checks
+Apply revision `0016` before enabling fleet traffic on the API and worker. Readiness checks
 the storefront columns, pickup speed column and runtime functions. Keep the default
 `ENABLE_DEMO_STORE=false` on regular services. On a dedicated synthetic demo,
 opt in with `ENABLE_DEMO_STORE=true` in the Render API environment. Keep
 `ENABLE_EVAL=false`. Startup creates missing demo accounts and their rider slots.
 Treat the demo as public and shared. Follow the [demo guide](../web/README.md#try-the-complete-ordering-demo).
-Disable the flag and restart before a binary rollback. Keep revision 0015 in place
+Disable the flag and restart before a binary rollback. Keep revision 0016 in place
 to preserve receipts and rider isolation. Rerun with a new backup name to verify no pending
 revision. Existing role passwords are never rotated by this command.
 Verify login as tomato, `SHOW search_path`, `SELECT postgis_version()`, denial
@@ -177,9 +177,9 @@ Verify migration revision, ownership, counts, payments, slot history and
 private tracking before considering any data recovery. Do not overwrite
 a submitted database.
 
-### Apply revision 0015 in GitHub Actions
+### Apply revision 0016 in GitHub Actions
 
-Use this workflow for the already-initialized Tomato Live database at `0014`.
+Use this workflow for the already-initialized Tomato Live database at `0015`.
 In the private repository, open **Settings → Secrets and variables → Actions →
 New repository secret**. Add the following five secrets.
 
@@ -191,13 +191,13 @@ New repository secret**. Add the following five secrets.
 | `TOMATO_BACKUP_GPG_PUBLIC_KEY` | The ASCII-armored public key used for your first backup. In Kleopatra, select your certificate and choose **Export**, or run `gpg --armor --export FULL_FINGERPRINT`. Paste the whole `PGP PUBLIC KEY BLOCK`. Keep the private key on your trusted machine. |
 | `TOMATO_BACKUP_GPG_FINGERPRINT` | The same full primary fingerprint used for the first backup. Copy it from your certificate details or `gpg --list-secret-keys --fingerprint`. |
 
-Once the workflow is on `main`, open **Actions → Migrate Tomato Live to 0015 →
+Once the workflow is on `main`, open **Actions → Migrate Tomato Live to 0016 →
 Run workflow**. Choose `main`, then type the same owner target from Supabase.
-The workflow requires `0014`, verifies the connection and recipient, and uploads
-an encrypted pre-migration dump before applying `0015`. Download the
-`tomato-before-0015` artifact from the run summary. GitHub retains it for seven
+The workflow requires `0015`, verifies the connection and recipient, and uploads
+an encrypted pre-migration dump before applying `0016`. Download the
+`tomato-before-0016` artifact from the run summary. GitHub retains it for seven
 days. Keep the downloaded encrypted dump and your recovery key. Look for
-`0015 (head)` in the last step. Remove the temporary owner password secret after
+`0016 (head)` in the last step. Remove the temporary owner password secret after
 the run and proceed to the Render API release separately.
 
 This job uses a standard Linux runner with a 12-minute timeout. Use your
@@ -281,5 +281,5 @@ Disable a regressing flag, restart the same service and verify a paid synthetic
 delivery with replay and slot release. Turning off idle wakeups restores
 frequent polling. Watch transfer immediately. If needed roll back to the last
 compatible image at the same URL, checking saved settings and secrets.
-Migrations 0012 through 0015 are additive. Leave them in place on binary rollback. Never
+Migrations 0012 through 0016 are additive. Leave them in place on binary rollback. Never
 downgrade a live database blindly. Keep the website rollback independent.
