@@ -27,6 +27,8 @@ export function Inbox({
   useEffect(() => {
     if (!waiting) {
       set([])
+      save(undefined)
+      show('')
       return
     }
     if (accepting || busy) return

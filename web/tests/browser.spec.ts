@@ -197,6 +197,7 @@ test('rider 202 hold, stale offer, assignment recovery, route disabled and deliv
   await expect(page.getByText(/no longer available/)).toBeVisible()
   await expect(page.getByText('Confirming location')).toBeVisible({ timeout: 7500 })
   await button(page, 'Go offline').click()
+  await expect(page.getByText(/no longer available/)).toHaveCount(0)
   await expect(page.getByLabel('Order ID', { exact: true })).toHaveCount(0)
   await expect(button(page, 'Mark delivered')).toHaveCount(2)
   await expect.poll(() => plans).toBe(1)
@@ -206,8 +207,12 @@ test('rider 202 hold, stale offer, assignment recovery, route disabled and deliv
   await expect(page.getByText('Follow each order independently.')).toBeVisible()
   await button(page, 'Mark delivered').first().click()
   await expect(button(page, 'Mark delivered')).toHaveCount(1)
-  await page.route('**/status', (r) => r.fulfill({ status: 403, json: {} }))
-  assigned = []
+  await expect(page.getByText(/Delivered #/)).toBeVisible()
+  // Revoke on the second mutation. A background refresh before it must still see the job.
+  await page.route('**/status', (r) => {
+    assigned = []
+    return r.fulfill({ status: 403, json: {} })
+  })
   await button(page, 'Mark delivered').click()
   await expect(page.getByRole('alert')).toContainText('cannot access')
   await expect(button(page, 'Mark delivered')).toHaveCount(0)
