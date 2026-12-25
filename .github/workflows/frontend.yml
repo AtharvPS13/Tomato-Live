@@ -16,6 +16,7 @@ jobs:
         working-directory: web
     env:
       WRANGLER_SEND_METRICS: 'false'
+      VITE_API_BASE_URL: https://api.example.invalid
     steps:
       - uses: actions/checkout@v6
         with:
@@ -30,4 +31,11 @@ jobs:
       - run: npm run build
       - run: npx playwright install --with-deps --only-shell chromium webkit
       - run: npm run test:e2e
+      - name: Reject a build for a different API
+        run: |
+          if VITE_API_BASE_URL=https://other.example.invalid npx wrangler deploy --dry-run > "$RUNNER_TEMP/release-check.log" 2>&1; then
+            echo "Wrangler accepted a mismatched API origin"
+            exit 1
+          fi
+          grep -F 'Static headers do not match the release API' "$RUNNER_TEMP/release-check.log"
       - run: npx wrangler deploy --dry-run

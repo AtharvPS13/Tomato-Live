@@ -1,7 +1,7 @@
 // @vitest-environment node
 import { beforeEach, afterEach, describe, it, expect, vi } from 'vitest'
 import { Client } from '../src/api/client'
-import { apiOrigin } from '../config'
+import { apiOrigin, releaseApiOrigin } from '../config'
 import { consume, track, decode, retryDelay } from '../src/api/stream'
 import { reducer, present, type Frame, type Action } from '../src/features/customer/state'
 import { replay } from '../src/sample/Sample'
@@ -244,4 +244,23 @@ it('uses only a configured exact origin', () => {
     'http://localhost:9000',
   ])
     expect(() => apiOrigin(url)).toThrow()
+})
+
+it('requires an explicit hosted HTTPS API for a release', () => {
+  expect(releaseApiOrigin('https://api.example.org')).toBe('https://api.example.org')
+  for (const url of [
+    undefined,
+    '',
+    'http://localhost:8080',
+    'https://localhost:8443',
+    'https://api.localhost',
+    'https://localhost.',
+    'https://api..example.org',
+    'https://-api.example.org',
+    'https://127.0.0.2',
+    'https://[::1]',
+    'https://0.0.0.0',
+    'https://api.example.org/api',
+  ])
+    expect(() => releaseApiOrigin(url)).toThrow()
 })

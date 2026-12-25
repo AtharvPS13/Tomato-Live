@@ -62,9 +62,21 @@ npm run test:unit
 npm run build
 npx playwright install --with-deps --only-shell chromium webkit
 npm run test:e2e
-WRANGLER_SEND_METRICS=false npx wrangler deploy --dry-run
 ```
 
 The browser suite uses synthetic HTTP fixtures, no real account secrets and no recorded traces. For a local production preview run `npm run preview -- --port 5173 --strictPort`. The preview serves the generated headers. To refresh `src/api/schema.ts`, run `npm run schema` only against an isolated local API with the optional evaluation and route endpoints enabled. Disable evaluation again for the live demo. Tracking frames are validated separately because the stream is documented as text.
 
-For an approved release, rebuild with the exact HTTPS API origin and add only the chosen frontend origin to the API's `WEB_ORIGINS`. Check the generated `dist/_headers` and rerun the suite and dry run. The static Worker has no script or bindings. The pinned tooling supports the 2026-12-17 compatibility date. Confirm the project name is available before publishing. Keep the API directly accessible. Verify navigation, hash reloads, preflight, errors, streaming, support throttling and role isolation from an independent network. Record the deployed asset version and previous working version for rollback. See [release checks](../deploy/README.md).
+## Check a release without publishing
+
+Use Node 24 in `web/`. Set the API's `WEB_ORIGINS` to the exact HTTPS website origin. Replace the placeholder below with the actual Render API origin, without a trailing slash or `/api`. Keep the same shell for all three commands after the export.
+
+```sh
+export VITE_API_BASE_URL='https://<your-service>.onrender.com'
+npm run build
+npm run test:e2e
+WRANGLER_SEND_METRICS=false npx wrangler deploy --dry-run
+```
+
+Local builds still default to `http://localhost:8080`. Wrangler rejects a missing or loopback API and checks that the security headers in `dist/` match the configured origin before upload. If the origin changes, rebuild and retest. The check leaves the tested files untouched. CI uses a reserved test hostname and mocked requests. It cannot establish that the live API is reachable or allows the website's origin.
+
+The static Worker has no script or bindings. The pinned tooling supports the 2026-12-17 compatibility date. Confirm the project name is available before publishing. Keep the API directly accessible. Verify navigation, hash reloads, preflight, errors, streaming, support throttling and role isolation from an independent network. Record the deployed asset version and previous working version for rollback. See [release checks](../deploy/README.md).
