@@ -457,3 +457,37 @@ async def test_assignments_are_private_and_follow_the_active_reservation(shop: S
         assert result.json() == [{"id": order, "status": status, "restaurant": None}]
         assert (await shop.move(order, "rider", target)).status_code == 200
     assert (await shop.client.get(path, headers=shop.auth("rider"))).json() == []
+
+
+async def test_fixed_pin_only_during_the_assigned_delivery_leg(shop: Shop) -> None:
+    order = await shop.ready()
+    rider = shop.ids["rider"]
+    path = f"/api/riders/{rider}/assignments/{order}/pin"
+
+    async def read(who: str = "rider") -> Response:
+        return await shop.client.get(path, headers=shop.auth(who))
+
+    assert (await shop.client.get(path)).status_code == 401
+    missing = await read()
+    assert missing.status_code == 403
+    shop.offer(order)
+    assert (await read()).status_code == 403
+    assert (await shop.move(order, "rider", "PICKED_UP")).status_code == 200
+    for who in ("customer", "restaurant", "rider2", "admin"):
+        assert (await read(who)).status_code == 403
+    other = path.replace(str(rider), str(shop.ids["rider2"]))
+    assert (await shop.client.get(other, headers=shop.auth("rider2"))).status_code == 403
+    result = await read()
+    assert result.status_code == 200
+    assert result.json() == shop.body()["delivery"]
+    assert result.headers["cache-control"] == "private, no-store"
+    assert (await shop.move(order, "rider", "DELIVERED")).status_code == 200
+    assert (await read()).status_code == 403
+
+
+async def test_cancelled_parcel_cannot_reveal_pin(shop: Shop) -> None:
+    order = await shop.ready()
+    shop.offer(order)
+    assert (await shop.move(order, "restaurant", "CANCELLED", reason="Closed")).is_success
+    path = f"/api/riders/{shop.ids['rider']}/assignments/{order}/pin"
+    assert (await shop.client.get(path, headers=shop.auth("rider"))).status_code == 403

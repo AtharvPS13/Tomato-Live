@@ -20,7 +20,6 @@ router = APIRouter(
 
 class Stop(BaseModel):
     order_id: UUID
-    delivery: Point
     added_minutes: float
 
 
@@ -103,9 +102,7 @@ def tracking_eta(alias: str, enabled: bool) -> tuple[str, str]:
 
 READ_ROUTE = text(f"""
     SELECT first_id, second_id, metres, saved, extra, needs_pickup,
-           ST_Y(pickup::geometry) AS lat, ST_X(pickup::geometry) AS lng,
-           ST_Y(first_pin::geometry) AS lat1, ST_X(first_pin::geometry) AS lng1,
-           ST_Y(second_pin::geometry) AS lat2, ST_X(second_pin::geometry) AS lng2
+           ST_Y(pickup::geometry) AS lat, ST_X(pickup::geometry) AS lng
     FROM ({plan_sql(":rider")}) plan
 """)
 
@@ -121,12 +118,9 @@ async def route(rider: OwnRider, db: Database, response: Response) -> Route:
     return Route(
         pickup=Point(lat=row.lat, lng=row.lng) if row.needs_pickup else None,
         stops=[
-            Stop(
-                order_id=row.first_id, delivery=Point(lat=row.lat1, lng=row.lng1), added_minutes=0
-            ),
+            Stop(order_id=row.first_id, added_minutes=0),
             Stop(
                 order_id=row.second_id,
-                delivery=Point(lat=row.lat2, lng=row.lng2),
                 added_minutes=row.extra,
             ),
         ],

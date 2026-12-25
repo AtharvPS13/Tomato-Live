@@ -46,6 +46,8 @@ When food is ready, Tomato Live finds an available rider nearby, reserves a deli
 
 The shared demo uses simulated payments and rider movement. Use only synthetic orders. Regular accounts require verified signed payment events and stronger passwords.
 
+[Private parcels](API_GUIDE.md#private-parcel-handoff) use a matching label for the kitchen, rider and customer. The rider can reveal the fixed delivery point after collecting that parcel. The label contains no name, address or phone number.
+
 Optional [private delivery confirmation](docs/DELIVERY_CONFIRMATION.md) lets the customer share a handoff code without revealing contact details.
 
 ## Architecture at a glance

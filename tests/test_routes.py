@@ -130,16 +130,17 @@ async def test_two_private_streams_and_route_only_refresh(
         assert latest(update)["eta_minutes"] == before["eta_minutes"] + 1
         assert latest(update)["version"] == before["version"]
         assert await hub.read(far, fleet.customer, None) is None
-        for team, order, companion, pin in [
-            (fleet, near, far, plan["stops"][1]),
-            (second, far, near, plan["stops"][0]),
-        ]:
+        assert all(set(stop) == {"order_id", "added_minutes"} for stop in plan["stops"])
+        for team, order, companion in [(fleet, near, far), (second, far, near)]:
+            other_lat = await fleet.value(
+                "SELECT ST_Y(dropoff::geometry) FROM orders WHERE id=:o", o=companion
+            )
             current = await hub.read(order, team.customer, None)
             assert current
             frame = tracking.frames(current, None, initial=True)
             reply = await ask(team, order)
             assert reply["eta_minutes"] == latest(frame)["eta_minutes"]
-            for secret in (str(companion), str(pin["delivery"]["lat"]), "stops", "pickup"):
+            for secret in (str(companion), str(other_lat), "stops", "pickup"):
                 assert secret not in frame and secret not in str(reply)
         assert (await fleet.move(near, fleet.restaurant, "CANCELLED", reason="Closed")).is_success
         reset = await anext(stream)

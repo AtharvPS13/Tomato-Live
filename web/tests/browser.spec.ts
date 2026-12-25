@@ -156,6 +156,8 @@ test('unpaid kitchen, payment, stale mutation reconciles and cancelling returns 
   await button(page, 'Refresh ticket').click()
   await button(page, 'Accept order').click()
   await expect(button(page, 'Mark ready')).toBeVisible()
+  await expect(page.getByText('TL-1111-1111-1111')).toBeVisible()
+  await expect(page.getByText(/Write only this label/)).toBeVisible()
 })
 test('rider 202 hold, stale offer, assignment recovery, route disabled and delivery cleanup', async ({
   page,
@@ -335,4 +337,37 @@ test('menu quantities, checkout retry, demo payment recovery and history without
   await button(page, 'My orders').click()
   await expect(page.locator('.order-row')).toContainText('Paid')
   expect(payments).toBe(1)
+})
+
+test('the private pin is fetched on demand and removed on delivery', async ({ page }) => {
+  let status = 'READY'
+  let reads = 0
+  await page.route('**/assignments', (r) => r.fulfill({
+    json: status === 'DELIVERED' ? [] : [{ id, status, restaurant: 'Tawa House' }],
+  }))
+  await page.route('**/assignments/' + id + '/pin', (r) => {
+    reads++
+    return r.fulfill({ json: { lat: 18.5362, lng: 73.8777 } })
+  })
+  await page.route('**/status', (r) => {
+    status = r.request().postDataJSON().status
+    return r.fulfill({ json: { ...order, status } })
+  })
+  await auth(page, 'rider')
+  await expect(page.getByText('TL-1111-1111-1111')).toBeVisible()
+  await expect(button(page, 'Show delivery pin')).toHaveCount(0)
+  await button(page, 'Confirm pickup').click()
+  await expect(button(page, 'Show delivery pin')).toBeVisible()
+  expect(reads).toBe(0)
+  const coords = page.getByText('18.53620, 73.87770')
+  await button(page, 'Show delivery pin').click()
+  await expect(coords).toBeVisible()
+  await button(page, 'Hide delivery pin').click()
+  await expect(coords).toHaveCount(0)
+  await button(page, 'Show delivery pin').click()
+  await expect(coords).toBeVisible()
+  expect(reads).toBe(2)
+  await button(page, 'Mark delivered').click()
+  await expect(coords).toHaveCount(0)
+  await expect(page.getByText('TL-1111-1111-1111')).toHaveCount(0)
 })
