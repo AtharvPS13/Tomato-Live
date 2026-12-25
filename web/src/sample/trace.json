@@ -1,0 +1,216 @@
+[
+  {
+    "at": 0,
+    "kind": "PLACED",
+    "version": 1
+  },
+  {
+    "at": 0,
+    "status": "PLACED",
+    "payment_status": "PENDING",
+    "version": 1,
+    "assigned": false,
+    "location": null,
+    "location_revision": null,
+    "location_received_at": null,
+    "gps_stale": false,
+    "eta_minutes": null,
+    "eta_reason": "AWAITING_PAYMENT"
+  },
+  {
+    "at": 3,
+    "kind": "PAYMENT_SUCCEEDED",
+    "version": 2
+  },
+  {
+    "at": 3,
+    "status": "PLACED",
+    "payment_status": "PAID",
+    "version": 2,
+    "assigned": false,
+    "location": null,
+    "location_revision": null,
+    "location_received_at": null,
+    "gps_stale": false,
+    "eta_minutes": null,
+    "eta_reason": "AWAITING_RESTAURANT"
+  },
+  {
+    "at": 6,
+    "kind": "ACCEPTED",
+    "version": 3
+  },
+  {
+    "at": 6,
+    "status": "ACCEPTED",
+    "payment_status": "PAID",
+    "version": 3,
+    "assigned": false,
+    "location": null,
+    "location_revision": null,
+    "location_received_at": null,
+    "gps_stale": false,
+    "eta_minutes": null,
+    "eta_reason": "PREPARING"
+  },
+  {
+    "at": 9,
+    "kind": "READY",
+    "version": 4
+  },
+  {
+    "at": 10,
+    "kind": "OFFERED",
+    "version": 5
+  },
+  {
+    "at": 10,
+    "status": "READY",
+    "payment_status": "PAID",
+    "version": 5,
+    "assigned": false,
+    "location": null,
+    "location_revision": null,
+    "location_received_at": null,
+    "gps_stale": false,
+    "eta_minutes": null,
+    "eta_reason": "SEARCHING_FOR_RIDER"
+  },
+  {
+    "at": 12,
+    "kind": "ASSIGNED",
+    "version": 6
+  },
+  {
+    "at": 12,
+    "status": "READY",
+    "payment_status": "PAID",
+    "version": 6,
+    "assigned": true,
+    "location": {
+      "lat": 0,
+      "lng": 0.1
+    },
+    "location_revision": 1,
+    "location_received_at": 12,
+    "gps_stale": false,
+    "eta_minutes": 10,
+    "eta_reason": null
+  },
+  {
+    "at": 15,
+    "kind": "PICKED_UP",
+    "version": 7
+  },
+  {
+    "at": 15,
+    "status": "PICKED_UP",
+    "payment_status": "PAID",
+    "version": 7,
+    "assigned": true,
+    "location": {
+      "lat": 0,
+      "lng": 0.1
+    },
+    "location_revision": 1,
+    "location_received_at": 12,
+    "gps_stale": false,
+    "eta_minutes": 8,
+    "eta_reason": null
+  },
+  {
+    "at": 19,
+    "status": "PICKED_UP",
+    "payment_status": "PAID",
+    "version": 7,
+    "assigned": true,
+    "location": {
+      "lat": 0,
+      "lng": 0.45
+    },
+    "location_revision": 2,
+    "location_received_at": 19,
+    "gps_stale": false,
+    "eta_minutes": 8,
+    "eta_reason": null
+  },
+  {
+    "at": 24,
+    "status": "PICKED_UP",
+    "payment_status": "PAID",
+    "version": 7,
+    "assigned": true,
+    "location": {
+      "lat": 0,
+      "lng": 0.55
+    },
+    "location_revision": 3,
+    "location_received_at": 24,
+    "gps_stale": false,
+    "eta_minutes": 8,
+    "eta_reason": null
+  },
+  {
+    "at": 84,
+    "status": "PICKED_UP",
+    "payment_status": "PAID",
+    "version": 7,
+    "assigned": true,
+    "location": null,
+    "location_revision": 3,
+    "location_received_at": 24,
+    "gps_stale": true,
+    "eta_minutes": null,
+    "eta_reason": "STALE_GPS"
+  },
+  {
+    "at": 88,
+    "status": "PICKED_UP",
+    "payment_status": "PAID",
+    "version": 7,
+    "assigned": true,
+    "location": {
+      "lat": 0,
+      "lng": 0.73
+    },
+    "location_revision": 4,
+    "location_received_at": 88,
+    "gps_stale": false,
+    "eta_minutes": 8,
+    "eta_reason": null
+  },
+  {
+    "at": 92,
+    "status": "PICKED_UP",
+    "payment_status": "PAID",
+    "version": 7,
+    "assigned": true,
+    "location": {
+      "lat": 0,
+      "lng": 0.84
+    },
+    "location_revision": 5,
+    "location_received_at": 92,
+    "gps_stale": false,
+    "eta_minutes": 8,
+    "eta_reason": null
+  },
+  {
+    "at": 95,
+    "kind": "DELIVERED",
+    "version": 8
+  },
+  {
+    "at": 95,
+    "status": "DELIVERED",
+    "payment_status": "PAID",
+    "version": 8,
+    "assigned": false,
+    "location": null,
+    "location_revision": null,
+    "location_received_at": null,
+    "gps_stale": false,
+    "eta_minutes": null,
+    "eta_reason": "DELIVERED"
+  }
+]
