@@ -72,6 +72,7 @@ async def run(
     *,
     enable_eval: bool = False,
     enable_surge_wakeups: bool = False,
+    enable_pickup_eta: bool = False,
     heartbeat: Path | None = None,
     idle: Settings | None = None,
 ) -> None:
@@ -80,7 +81,9 @@ async def run(
     activity = Activity() if idle else None
 
     async def match() -> float:
-        claimed = await dispatch.match_once(engine, enable_eval=enable_eval)
+        claimed = await dispatch.match_once(
+            engine, enable_eval=enable_eval, enable_pickup_eta=enable_pickup_eta
+        )
         return 0 if claimed else 0.1
 
     async def expire() -> float:
@@ -147,6 +150,7 @@ async def main(check: bool) -> None:
                     engine,
                     enable_eval=settings.enable_eval,
                     enable_surge_wakeups=settings.enable_surge_wakeups,
+                    enable_pickup_eta=settings.enable_pickup_eta,
                     heartbeat=settings.worker_heartbeat,
                     idle=settings if settings.enable_idle_wakeups else None,
                 )

@@ -50,12 +50,18 @@ async def audit(fleet: Fleet, *, burst: bool) -> None:
             assert stats.p95_seconds < 2, "Dispatch p95 reached the 2 second limit"
 
 
-async def simulate(fleet: Fleet, burst: bool, support_burst: bool, mixed: bool) -> None:
+async def simulate(
+    fleet: Fleet, burst: bool, support_burst: bool, mixed: bool, slow_fleet: bool
+) -> None:
     check_routes = (
         mixed
         and "/api/riders/{rider_id}/route"
         in (await fleet.client.get("/openapi.json")).json()["paths"]
     )
+
+    def angle(i: int, step: int) -> float:
+        # Quarter pace on alternate trajectories produces sustained slow samples.
+        return i + step / (40 if slow_fleet and i % 2 else 10)
 
     async def ping_batch(step: int, sequence: int) -> list[Response]:
         return list(
@@ -64,8 +70,8 @@ async def simulate(fleet: Fleet, burst: bool, support_burst: bool, mixed: bool) 
                     fleet.ping(
                         rider,
                         sequence=sequence,
-                        lat=18.52 + 0.005 * math.sin(i + step / 10),
-                        lng=73.86 + 0.004 * math.cos(i + step / 10),
+                        lat=18.52 + 0.005 * math.sin(angle(i, step)),
+                        lng=73.86 + 0.004 * math.cos(angle(i, step)),
                     )
                     for i, rider in enumerate(fleet.riders)
                 )
@@ -373,7 +379,7 @@ async def simulate(fleet: Fleet, burst: bool, support_burst: bool, mixed: bool) 
         assert missed_batches == 0, "GPS writes did not keep up with the five-second cadence"
 
 
-async def main(url: str, burst: bool, support_burst: bool, mixed: bool) -> None:
+async def main(url: str, burst: bool, support_burst: bool, mixed: bool, slow_fleet: bool) -> None:
     settings = Settings()
     if not settings.enable_eval or not settings.webhook_secret:
         raise RuntimeError("Set ENABLE_EVAL=true and WEBHOOK_SECRET on the disposable stack")
@@ -410,7 +416,7 @@ async def main(url: str, burst: bool, support_burst: bool, mixed: bool) -> None:
                 tokens,
             )
             assert len(fleet.riders) == 100
-            await simulate(fleet, burst, support_burst, mixed)
+            await simulate(fleet, burst, support_burst, mixed, slow_fleet)
     finally:
         await db.dispose()
 
@@ -421,6 +427,9 @@ if __name__ == "__main__":
     parser.add_argument(
         "--mixed", action="store_true", help="Vary drops and inspect two-order routes"
     )
+    parser.add_argument(
+        "--slow-fleet", action="store_true", help="Move half the riders at quarter speed"
+    )
     profile = parser.add_mutually_exclusive_group()
     profile.add_argument(
         "--support-burst",
@@ -429,4 +438,4 @@ if __name__ == "__main__":
     )
     profile.add_argument("--burst", action="store_true", help="Hold 200 slots and queue 100 orders")
     args = parser.parse_args()
-    asyncio.run(main(args.url, args.burst, args.support_burst, args.mixed))
+    asyncio.run(main(args.url, args.burst, args.support_burst, args.mixed, args.slow_fleet))

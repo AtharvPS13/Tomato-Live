@@ -49,6 +49,30 @@ work, checks for stale riders continue while offers are pending, and
 reconciliation remains periodic. A lost connection restores polling until
 LISTEN and a new scan succeed. Disabling the flag restores continuous polling.
 
+### Pickup time ranking
+
+The worker sets `tomato.pickup_eta` locally in the transaction that claims a
+job, together with its existing timeouts. Both reads in `reserve_dispatch`
+use that setting. Untried riders keep priority. The radius, free slot, account
+scope and GPS freshness checks apply before ranking. With the flag off, only
+distance and rider ID break ties within a retry group.
+
+Migration `0015` reuses the distance measured by the existing speed trigger.
+It stores the latest slow sample and an effective pickup speed on the current
+location row. Two consecutive trusted intervals of 2 to 30 seconds must
+each show at least 3 and less than 20 km/h. Use the faster of the two speeds
+with a 10 km/h floor. An accepted fix outside these bounds resets the signal.
+A held jump leaves the previous reading and its deadline intact.
+
+For distance `d` in metres, the baseline in seconds is `d * 1.25 * 3.6 / 20`.
+A qualifying pair with a latest fix under 30 seconds old gets a score of
+`max(baseline, d * 1.25 * 3.6 / pickup_kmh - 15)`. This absorbs the first
+15 seconds of predicted delay and caps the slowdown at twice the baseline.
+All others use the baseline. Lower scores win, then shorter distance and
+rider ID. A fix aged 30 to 59 seconds still counts for proximity. At 60
+seconds the rider is ineligible. Customer tracking keeps its own speed
+smoothing and saved delivery target.
+
 ## Tracking
 
 Each API process uses one dedicated PostgreSQL LISTEN connection. Triggers

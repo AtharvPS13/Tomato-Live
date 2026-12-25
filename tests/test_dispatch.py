@@ -190,18 +190,21 @@ async def test_two_riders_wake_distinct_orders_and_skip_locked_jobs(fleet: Fleet
         )
 
 
-async def test_untried_rider_has_priority_even_after_cooldown(fleet: Fleet) -> None:
+@pytest.mark.parametrize("pickup_eta", [False, True])
+async def test_untried_rider_has_priority_even_after_cooldown(
+    fleet: Fleet, pickup_eta: bool
+) -> None:
     first, second = fleet.riders
     assert (await fleet.ping(second, lat=18.5205)).status_code == 200
     order = await fleet.ready()
-    await match(fleet)
+    assert await dispatch.match_once(fleet.db, enable_eval=True, enable_pickup_eta=pickup_eta)
     old = (await inbox(fleet, first))[0]["offer_id"]
     await fleet.execute("UPDATE offers SET expires_at=now() WHERE id=:id", id=old)
     await dispatch.sweep(fleet.db, enable_eval=True)
     await fleet.execute(
         "UPDATE offers SET released_at=now()-interval '6 seconds' WHERE id=:id", id=old
     )
-    await match(fleet)
+    assert await dispatch.match_once(fleet.db, enable_eval=True, enable_pickup_eta=pickup_eta)
     assert (await inbox(fleet, second))[0]["order_id"] == str(order)
 
 
@@ -449,7 +452,8 @@ async def test_lock_timeout_defers_without_using_failure_budget(fleet: Fleet) ->
     assert (await inbox(fleet, first))[0]["order_id"] == str(order)
 
 
-async def test_evaluation_order_skips_closer_real_rider(fleet: Fleet) -> None:
+@pytest.mark.parametrize("pickup_eta", [False, True])
+async def test_evaluation_order_skips_closer_real_rider(fleet: Fleet, pickup_eta: bool) -> None:
     order = await fleet.ready()
     for rider in fleet.riders:
         assert (await fleet.ping(rider, lat=18.5205)).status_code == 200
@@ -468,14 +472,15 @@ async def test_evaluation_order_skips_closer_real_rider(fleet: Fleet) -> None:
             name=real.hex,
             o=order,
         )
-        await match(fleet)
+        assert await dispatch.match_once(fleet.db, enable_eval=True, enable_pickup_eta=pickup_eta)
         assert (await inbox(fleet, fleet.riders[0]))[0]["order_id"] == str(order)
     finally:
         await fleet.execute("DELETE FROM orders WHERE id=:id", id=order)
         await fleet.execute("DELETE FROM actors WHERE id=:id", id=real)
 
 
-async def test_rerank_after_rider_moves(fleet: Fleet) -> None:
+@pytest.mark.parametrize("pickup_eta", [False, True])
+async def test_rerank_after_rider_moves(fleet: Fleet, pickup_eta: bool) -> None:
     order = await fleet.ready()
     first, second = fleet.riders
     # Hold an out-of-range jump until a second ping confirms it during the lock wait.
@@ -485,6 +490,7 @@ async def test_rerank_after_rider_moves(fleet: Fleet) -> None:
         r=first,
     )
     async with fleet.db.begin() as worker:
+        await dispatch.limits(worker, enable_pickup_eta=pickup_eta)
         await worker.execute(text("SET LOCAL lock_timeout='8s'"))
         job = (
             (
