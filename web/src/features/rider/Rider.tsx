@@ -85,6 +85,7 @@ export default function Rider({ client }: { client: Client }) {
   const [sync, resync] = useState(0)
   const [syncError, warnSync] = useState('')
   const submitting = useRef(false)
+  const [codes, setCodes] = useState<Record<string, string>>({})
   const [jobs, set] = useState<Job[]>([]),
     [busy, start] = useState(''),
     [error, show] = useState(''),
@@ -161,6 +162,7 @@ export default function Rider({ client }: { client: Client }) {
     return () => scope.abort()
   }, [client, jobs, refresh])
   function remove(id: string) {
+    setCodes((current) => Object.fromEntries(Object.entries(current).filter(([key]) => key !== id)))
     plan(undefined)
     set((current) => current.filter((job) => job.id !== id))
   }
@@ -186,7 +188,12 @@ export default function Rider({ client }: { client: Client }) {
     show('')
     report('')
     try {
-      const result = await client.move(job.id, next)
+      const result = await client.move(
+        job.id,
+        next,
+        undefined,
+        next === 'DELIVERED' ? codes[job.id]?.trim() || undefined : undefined,
+      )
       reconcile(result)
       if (result.status === 'DELIVERED') report('Delivered ' + ref(job.id))
     } catch (e) {
@@ -319,6 +326,20 @@ export default function Rider({ client }: { client: Client }) {
                         ? stop.added_minutes.toFixed(1) + ' extra min'
                         : 'No detour'}
                     </p>
+                  )}
+                  {!pickup && (
+                    <label>
+                      Delivery code (if required)
+                      <input
+                        autoComplete="off"
+                        value={codes[job.id] ?? ''}
+                        maxLength={10}
+                        onChange={(e) =>
+                          setCodes((previous) => ({ ...previous, [job.id]: e.target.value }))
+                        }
+                        disabled={!!busy}
+                      />
+                    </label>
                   )}
                   <button
                     className={i === nextIndex ? 'primary' : 'secondary'}

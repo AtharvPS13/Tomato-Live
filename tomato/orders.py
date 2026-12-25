@@ -1,7 +1,9 @@
 """Order creation, ownership and transitions shared by the API and payment handler."""
 
 import asyncio
+import base64
 import hashlib
+import hmac
 import random
 from collections.abc import Awaitable, Callable
 from datetime import datetime
@@ -13,7 +15,15 @@ from fastapi import APIRouter, Header, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy import text
 
-from tomato.auth import Commands, CurrentActor, Database, Role, TokenClaims, unauthorized
+from tomato.auth import (
+    Commands,
+    CurrentActor,
+    Database,
+    Role,
+    SigningKey,
+    TokenClaims,
+    unauthorized,
+)
 from tomato.catalog import MENUS, Basket, MenuOrder, quote
 from tomato.errors import ErrorResponse
 from tomato.evaluation import Point
@@ -58,11 +68,14 @@ class StatusChange(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
     status: Stage
     reason: str | None = Field(default=None, min_length=1, max_length=500, pattern=r"^[^\x00]+$")
+    handoff_code: str | None = Field(default=None, pattern=r"^[A-Za-z2-7]{10}$")
 
     @model_validator(mode="after")
     def check_reason(self) -> Self:
         if (self.status == "CANCELLED") != (self.reason is not None):
             raise ValueError("Supply a reason only when cancelling an order")
+        if self.handoff_code is not None and self.status != "DELIVERED":
+            raise ValueError("Supply a handoff code only when delivering an order")
         return self
 
 
@@ -255,6 +268,50 @@ async def read_order(
     return Ticket.model_validate(row)
 
 
+class HandoffCode(BaseModel):
+    code: str
+
+
+def delivery_code(order_id: UUID, secret: SigningKey) -> str:
+    # Domain separation and the full order UUID keep codes independent of JWTs and orders.
+    digest = hmac.digest(
+        secret.get_secret_value().encode(), b"tomato:delivery:v1:" + order_id.bytes, "sha256"
+    )
+    return base64.b32encode(digest)[:10].decode("ascii")
+
+
+@router.get("/{order_id}/handoff", response_model=HandoffCode)
+async def handoff(
+    order_id: UUID,
+    actor: TokenClaims,
+    db: Commands,
+    request: Request,
+    response: Response,
+    secret: SigningKey,
+) -> HandoffCode:
+    """Only the owning customer can obtain the code after pickup."""
+    if not request.app.state.enable_handoff_code:
+        raise HTTPException(404, "Delivery confirmation is disabled")
+    actor.require_role(Role.CUSTOMER)
+    rows = await db.query(
+        """
+        SELECT EXISTS (
+            SELECT FROM orders WHERE id=%(id)s AND customer_id=a.id
+                AND status='PICKED_UP' AND payment_status='PAID'
+        ) AS available
+        FROM actors a WHERE a.id=%(actor)s AND a.role='customer' AND a.enabled
+            AND (NOT a.is_eval OR %(enable_eval)s)
+        """,
+        {"id": order_id, "actor": actor.id, "enable_eval": request.app.state.enable_eval},
+    )
+    if not rows:
+        raise unauthorized()
+    if not rows[0]["available"]:
+        raise HTTPException(403, "Access denied")
+    response.headers["Cache-Control"] = "private, no-store"
+    return HandoffCode(code=delivery_code(order_id, secret))
+
+
 TRANSITION: Final = """
     SELECT transition_order(
         %(id)s, %(actor)s, %(role)s, %(enable_eval)s, %(target)s, %(reason)s
@@ -269,7 +326,12 @@ CONFLICTS = {
 
 @router.post("/{order_id}/status")
 async def change_status(
-    order_id: UUID, data: StatusChange, actor: TokenClaims, db: Commands, request: Request
+    order_id: UUID,
+    data: StatusChange,
+    actor: TokenClaims,
+    db: Commands,
+    request: Request,
+    secret: SigningKey,
 ) -> Order:
     """Advance one stage or cancel before pickup with a reason."""
     params: dict[str, object] = {
@@ -280,6 +342,32 @@ async def change_status(
         "target": data.status,
         "reason": data.reason,
     }
+
+    if request.app.state.enable_handoff_code and data.status == "DELIVERED":
+        actor.require_role(Role.RIDER)
+        if not hmac.compare_digest(
+            (data.handoff_code or "").upper(), delivery_code(order_id, secret)
+        ):
+            # Failed verification cannot mutate an order. Check the caller before
+            # exposing the retryable input error. A correct code still goes through
+            # the ordinary atomic transition, which rechecks ownership and stage.
+            rows = await db.query(
+                """
+                SELECT EXISTS(
+                    SELECT FROM offers f JOIN orders o ON o.id=f.order_id
+                    WHERE f.order_id=%(id)s AND f.rider_id=a.id
+                        AND f.state='ASSIGNED' AND o.status='PICKED_UP'
+                ) AS assigned
+                FROM actors a WHERE a.id=%(actor)s AND a.role='rider' AND a.enabled
+                    AND (NOT a.is_eval OR %(enable_eval)s)
+                """,
+                params,
+            )
+            if not rows:
+                raise unauthorized()
+            if not rows[0]["assigned"]:
+                raise HTTPException(403, "Access denied")
+            raise HTTPException(422, "Delivery confirmation code is required or invalid")
 
     async def advance() -> Order:
         # One PostgreSQL transaction. No lock survives the client round trip.

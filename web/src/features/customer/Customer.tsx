@@ -249,6 +249,50 @@ function Create({
     </main>
   )
 }
+function Handoff({ client, id }: { client: Client; id: string }) {
+  const [code, showCode] = useState('')
+  const [error, showError] = useState('')
+  const [busy, setBusy] = useState(false)
+  const active = useRef<AbortController | null>(null)
+  useEffect(() => () => active.current?.abort(), [])
+  async function reveal() {
+    if (active.current) return
+    const scope = new AbortController()
+    active.current = scope
+    setBusy(true)
+    showError('')
+    try {
+      const result = await client.handoff(id, scope.signal)
+      if (!scope.signal.aborted) showCode(result.code)
+    } catch (e) {
+      if (!scope.signal.aborted)
+        showError(
+          e instanceof RequestError && e.status === 404
+            ? 'This delivery does not require a confirmation code.'
+            : failure(e),
+        )
+    } finally {
+      if (!scope.signal.aborted) {
+        active.current = null
+        setBusy(false)
+      }
+    }
+  }
+  return (
+    <section className="stack">
+      <h2>Delivery confirmation</h2>
+      <p>Share the code only with your assigned rider when the parcel reaches you.</p>
+      {code ? (
+        <strong className="pin" role="status">{code}</strong>
+      ) : (
+        <button className="secondary" disabled={busy} onClick={() => void reveal()}>
+          {busy ? 'Checking…' : 'Show delivery code'}
+        </button>
+      )}
+      <Notice message={error} />
+    </section>
+  )
+}
 function Delivery({
   selection,
   client,
@@ -369,6 +413,7 @@ function Delivery({
           )}
         </article>
         <TicketPanel ticket={ticket}>
+          {order.status === 'PICKED_UP' && <Handoff key={order.id} client={client} id={order.id} />}
           <Help
             sample={false}
             revision={key}
