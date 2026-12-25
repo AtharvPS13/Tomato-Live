@@ -134,7 +134,14 @@ def bootstrap(conn: Connection) -> None:
     """)
 
 
-def migrate(target: str, archive: Path) -> None:
+def migrate(
+    target: str,
+    archive: Path,
+    *,
+    backup_only: bool = False,
+    expect_current: str | None = None,
+    expect_head: str | None = None,
+) -> None:
     os.umask(0o077)
     settings = Settings(_env_file=None)
     endpoint = f"{settings.postgres_host}:{settings.postgres_port}"
@@ -166,6 +173,7 @@ def migrate(target: str, archive: Path) -> None:
     cfg = Config("alembic.ini")
     scripts = ScriptDirectory.from_config(cfg)
     (head,) = scripts.get_heads()
+    require(expect_head is None or head == expect_head, "Unexpected migration head in checkout")
     engine = create_engine(
         settings.database_url,
         poolclass=pool.NullPool,
@@ -173,6 +181,8 @@ def migrate(target: str, archive: Path) -> None:
         connect_args={"connect_timeout": 5},
     )
     with engine.begin() as conn:
+        if backup_only:
+            conn.exec_driver_sql("SET TRANSACTION READ ONLY")
         db, owner, version = conn.exec_driver_sql(
             "SELECT current_database(), current_user, current_setting('server_version_num')::int"
         ).one()
@@ -192,6 +202,10 @@ def migrate(target: str, archive: Path) -> None:
         conn.exec_driver_sql("SET LOCAL search_path=public, extensions, pg_temp")
         context = MigrationContext.configure(conn)
         current = context.get_current_revision()
+        require(
+            expect_current is None or current == expect_current,
+            f"Expected database revision {expect_current}, found {current}",
+        )
         if current:
             require(current in {r.revision for r in scripts.walk_revisions()}, "Unknown revision")
         # Revision numbers such as 0001 are not unique to this application.
@@ -260,6 +274,9 @@ def migrate(target: str, archive: Path) -> None:
                 "Expected an empty public schema and an unused runtime role",
             )
         backup(settings, archive)
+        if backup_only:
+            print(f"PostgreSQL {version}, revision {current}, backup encrypted")
+            return
         bootstrap(conn)
         cfg.attributes["connection"] = conn
         command.upgrade(cfg, "head")
@@ -301,5 +318,14 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--confirm", required=True, help="owner@host:5432/database")
     parser.add_argument("--backup", type=Path, required=True, help="New encrypted archive path")
+    parser.add_argument("--backup-only", action="store_true", help="Back up without applying DDL")
+    parser.add_argument("--expect-current", help="Fail unless the database is at this revision")
+    parser.add_argument("--expect-head", help="Fail unless the checkout has this migration head")
     args = parser.parse_args()
-    migrate(args.confirm, args.backup)
+    migrate(
+        args.confirm,
+        args.backup,
+        backup_only=args.backup_only,
+        expect_current=args.expect_current,
+        expect_head=args.expect_head,
+    )
