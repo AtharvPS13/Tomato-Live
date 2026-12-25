@@ -21,6 +21,7 @@ When food is ready, Tomato Live finds an available rider nearby, reserves a deli
 - [Run locally](#run-locally)
 - [API and evaluator setup](#api-and-evaluator-setup)
 - [Testing and performance](#testing-and-performance)
+  - [Final load test](#final-load-test)
 - [Deployment](#deployment)
 - [Project layout and documentation](#project-layout-and-documentation)
 
@@ -207,7 +208,30 @@ docker compose run --rm --no-deps checks sh -ec '
 | Integrity | Zero overlapping live offers, double assignments, excess capacity, late/unpaid accepts |
 | Tracking | 30 monitored deliveries, committed milestones and no unexpected stream resets |
 
-**Recorded benchmark:** [constrained release rehearsal](https://github.com/AtharvPS13/Tomato-Live/actions/runs/51592008470) on commit `be725b8`, with 0.1 vCPU and 512 MiB for API, worker and proxy (PostgreSQL separate).
+### Final load test
+
+[GitHub Actions run #23](https://github.com/AtharvPS13/Tomato-Live/actions/runs/51823760359) · [Job log](https://github.com/AtharvPS13/Tomato-Live/actions/runs/51823760359/job/160216507431) · [Test setup](https://github.com/AtharvPS13/Tomato-Live/tree/5b693683210f990c07b97badcddaab16ccb52b77) · [Measurement details](ARCHITECTURE.md#final-load-test)
+
+**All 300 orders received a first offer in under 200 ms.** The simulator sent 300 orders over 120 seconds with 100 moving riders. The dispatch target was a p95 below 2 seconds.
+
+| What was measured | Result |
+| --- | ---: |
+| READY to first offer, p95 | **99 ms** |
+| READY to first offer, p99 | 105 ms |
+| Longest READY to first offer | 199 ms |
+| Orders waiting 2 seconds or more | 0 / 300 |
+| READY to rider's HTTP receipt, p95 | 690 ms |
+| Paid orders delivered with a confirmation code | 300 / 300 |
+| GPS updates / missed five-second deadlines | 2,500 / 0 |
+| Tracking streams completed / reset | 30 / 0 |
+| Double assignments or overlapping reservations | 0 |
+
+This single mixed run used a disposable GitHub Actions stack. The API, worker and Caddy shared **0.1 vCPU and 512 MiB** with PostgreSQL running separately. GPS pickup ranking, private handoff, route batching, surge and idle wakeups, rate limits and admin polling were active. Support used the local fallback. Hosted latency and external model calls remain unmeasured by this run.
+
+<details>
+<summary>Earlier paced trials and saturation testing</summary>
+
+**Earlier benchmark** [constrained release rehearsal](https://github.com/AtharvPS13/Tomato-Live/actions/runs/51592008470) on commit `be725b8`, with 0.1 vCPU and 512 MiB for API, worker and proxy (PostgreSQL separate).
 
 | Three paced trials | Result |
 | --- | --- |
@@ -220,6 +244,8 @@ docker compose run --rm --no-deps checks sh -ec '
 See [PR #29](https://github.com/AtharvPS13/Tomato-Live/pull/29) for the full measurements, CPU limits and previous failing trials. These are historical disposable-runner results, not measured hosted latency.
 
 The simulator audits historical reservation intervals in addition to final states. It reports p95, p99, maximum latency, drain time and GPS deadlines. Saturation deliberately includes time waiting for available slots and is reported separately. Run both profiles using the [load test guide](API_GUIDE.md#dispatch-load-test) or the manual Backend workflow. Hosted performance depends on the release and provider limits; the test gates are targets, not a production SLA.
+
+</details>
 
 ## Deployment
 

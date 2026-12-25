@@ -15,7 +15,7 @@ The central problem is coordinating a paid order with a rider who has available 
 7. [Overload and bonus features](#7-overload-and-bonus-features)
 8. [Deployment and security](#8-deployment-and-security)
 9. [Engineering trade-offs and limits](#9-engineering-trade-offs-and-limits)
-10. [Verification](#10-verification)
+10. [Verification](#10-verification) · [Final load test](#final-load-test)
 
 ## 1. System overview
 
@@ -299,4 +299,31 @@ At the stated workload, mean order arrival during the paced run is 2.5 orders pe
 - [Load driver](tests/dispatch_load.py) exercises 300 orders, 100 moving riders and 30 SSE observers. Paced and saturation results are separated.
 - [Backend CI](https://github.com/AtharvPS13/Tomato-Live/actions/workflows/ci.yml) and [release rehearsal](.github/workflows/rehearsal.yml) provide repeatable evidence.
 
-Start with the [README walkthrough](README.md#walkthrough) and use the [API and testing guide](API_GUIDE.md) to reproduce the flow. For the walkthrough discussion, focus on the two unique indexes, the deadline check after locking, and the indexed, batched current-location writes.
+### Final load test
+
+[Release rehearsal #23](https://github.com/AtharvPS13/Tomato-Live/actions/runs/51823760359) passed on 25 December 2026. The [job log](https://github.com/AtharvPS13/Tomato-Live/actions/runs/51823760359/job/160216507431) records the resource limits, feature flags and audit output. The [qualification commit](https://github.com/AtharvPS13/Tomato-Live/commit/5b693683210f990c07b97badcddaab16ccb52b77) adds the mixed workload to the [release under test](https://github.com/AtharvPS13/Tomato-Live/commit/32808b5bc969fc3568667633488ed8e3c47a5bf1).
+
+The simulator scheduled one order every 400 ms for 120 seconds. It sent a batch of GPS fixes every five seconds for 100 riders with two slots each. Half followed slower trajectories. Each order went through payment, kitchen preparation, an offer, acceptance, pickup and the private handoff API. The last delivery finished at 120.5 seconds.
+
+| Interval | p95 | p99 | Maximum |
+| --- | ---: | ---: | ---: |
+| READY to first stored offer | **99 ms** | 105 ms | 199 ms |
+| READY to rider HTTP receipt | 690 ms | Unrecorded | Unrecorded |
+| First offer to rider HTTP receipt | 600 ms | Unrecorded | Unrecorded |
+
+The two-second gate uses the first row. For each paid, delivered order the audit subtracts `orders.ready_at` from the earliest `offers.offered_at` using the database clock. It checks all 300 deliveries and computes the continuous 95th percentile. Zero orders reached two seconds. Rider receipt includes the simulator's polling interval and the authenticated HTTP read. The simulator uses a read-only database query to identify riders to poll. Percentiles for separate intervals cannot be added.
+
+| Check | Observed result |
+| --- | --- |
+| Reservation history | 300 completed, zero live slots left, zero order or slot overlaps, double assignments, invalid slots, late accepts, unpaid offers or unpaid accepts |
+| GPS and pickup ranking | 2,500 timed writes, longest batch 1.497 s, zero missed deadlines, 50 riders with qualifying speed samples at the final check |
+| Live tracking | 30 of 30 SSE streams reached delivery, zero resets and early closes |
+| Private handoff | 300 confirmed deliveries |
+| Two-order routes | 84 pair checks, 50 distinct suggestions, 101.4 km of modeled savings across suggestions |
+| Support rate limits | Six bursts of 20 requests, 21 successful responses and 99 expected HTTP 429 responses |
+| Admin diagnostics | 12 successful snapshots, zero HTTP failures |
+| Runtime | 194.1 MiB peak container memory, zero out-of-memory kills, process restarts, listener failures or tracking failures |
+
+The API, worker and Caddy shared 0.1 vCPU and 512 MiB. A separate PostgreSQL 17 / PostGIS container used schema 0015. Both idle and surge wakeups were enabled. The run used deterministic support responses with no external Gemini call. Route savings are estimates, and the paced workload does not establish saturation capacity, cold-start time under traffic or hosted Render-to-Supabase latency.
+
+**Reproduce the run.** In [Release rehearsal](https://github.com/AtharvPS13/Tomato-Live/actions/workflows/rehearsal.yml), select the `qualification/final-all-features` branch at `5b69368` and choose `mixed`. That branch runs one all-feature trial. The [pinned runner](https://github.com/AtharvPS13/Tomato-Live/blob/5b693683210f990c07b97badcddaab16ccb52b77/deploy/qualify.sh) and [load driver](https://github.com/AtharvPS13/Tomato-Live/blob/5b693683210f990c07b97badcddaab16ccb52b77/tests/dispatch_load.py) document the exact workload. The default branch's mixed profile runs a different comparison series.
