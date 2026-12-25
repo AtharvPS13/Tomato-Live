@@ -104,7 +104,16 @@ async def simulate(fleet: Fleet, burst: bool, support_burst: bool, mixed: bool) 
                 headers=fleet.auth(fleet.customer),
                 json={"order_id": str(order), "question": "Where is my order?"},
             )
-            assert response.status_code in (200, 429)
+            if response.status_code not in (200, 429):
+                error = (
+                    response.json().get("error", {}).get("code")
+                    if response.headers.get("Content-Type", "").startswith("application/json")
+                    else None
+                )
+                raise AssertionError(
+                    f"Support burst returned HTTP {response.status_code} "
+                    f"(error={error}, elapsed={time.monotonic() - started:.1f}s)"
+                )
             if response.status_code == 429:
                 assert int(response.headers["Retry-After"]) > 0
                 assert response.json()["error"]["code"] == "TOO_MANY_REQUESTS"
