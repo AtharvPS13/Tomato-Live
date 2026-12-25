@@ -213,23 +213,29 @@ docker compose run --rm --no-deps checks sh -ec '
 
 ### Final load test
 
-[GitHub Actions run #23](https://github.com/AtharvPS13/Tomato-Live/actions/runs/51823760359) · [Job log](https://github.com/AtharvPS13/Tomato-Live/actions/runs/51823760359/job/160216507431) · [Test setup](https://github.com/AtharvPS13/Tomato-Live/tree/5b693683210f990c07b97badcddaab16ccb52b77) · [Measurement details](ARCHITECTURE.md#final-load-test)
+[GitHub Actions: traffic rehearsal](https://github.com/AtharvPS13/Tomato-Live/actions/runs/51829970553) · [Job log](https://github.com/AtharvPS13/Tomato-Live/actions/runs/51829970553/job/160236536037) · [Tested commit](https://github.com/AtharvPS13/Tomato-Live/commit/79120857f81801aa6d380cc72deeb768e81d9f8d) · [Measurement details](ARCHITECTURE.md#final-load-test)
 
-**All 300 orders received a first offer in under 200 ms.** The simulator sent 300 orders over 120 seconds with 100 moving riders. The dispatch target was a p95 below 2 seconds.
+**All 300 orders received their first stored offer within 414 ms**, with fleet traffic and private parcel handoff enabled. The simulator scheduled 300 orders over 120 seconds with 100 moving riders.
 
 | What was measured | Result |
 | --- | ---: |
-| READY to first offer, p95 | **99 ms** |
-| READY to first offer, p99 | 105 ms |
-| Longest READY to first offer | 199 ms |
-| Orders waiting 2 seconds or more | 0 / 300 |
-| READY to rider's HTTP receipt, p95 | 690 ms |
-| Paid orders delivered with a confirmation code | 300 / 300 |
-| GPS updates / missed five-second deadlines | 2,500 / 0 |
-| Tracking streams completed / reset | 30 / 0 |
+| READY to first offer, p95 | **105 ms** |
+| READY to first offer, p99 | 205 ms |
+| Longest READY to first offer | 414 ms |
+| Orders waiting at least 2 seconds for first offer | 0 / 300 |
+| READY to rider HTTP receipt, p95 | **1.186 s** |
+| READY to rider HTTP receipt, p99 / maximum | 1.704 s / 2.209 s |
+| Rider receipts at or above 2 seconds | 2 / 300 |
+| Paid orders delivered with confirmation code | 300 / 300 |
+| Private pin reads after pickup | 300 / 300 |
+| GPS updates / missed five-second deadlines | 2,400 / 0 |
+| Tracking streams completed / resets | 30 / 0 |
 | Double assignments or overlapping reservations | 0 |
+| Active fleet slowdown cells at final check | 4 |
 
-This single mixed run used a disposable GitHub Actions stack. The API, worker and Caddy shared **0.1 vCPU and 512 MiB** with PostgreSQL running separately. GPS pickup ranking, private handoff, route batching, surge and idle wakeups, rate limits and admin polling were active. Support used the local fallback. Hosted latency and external model calls remain unmeasured by this run.
+The API, worker and Caddy shared **0.1 vCPU and 512 MiB**, with PostgreSQL 17 / PostGIS running separately on schema 0016. Both new features and all previous optional backend features were active. Support used the local fallback. The benchmark uses simulated rider movement and does not establish hosted latency or real-world traffic accuracy.
+
+The earlier [traffic trial](https://github.com/AtharvPS13/Tomato-Live/actions/runs/51828909005) measured a rider receipt p95 of 1.803 s before pin and route reads were consolidated into single database statements. The final run measured a 34.2% improvement. The earlier trial's post-run audit failed; its workload completed. The [pre-traffic qualification](https://github.com/AtharvPS13/Tomato-Live/actions/runs/51823760359) remains available as historical evidence.
 
 <details>
 <summary>Earlier paced trials and saturation testing</summary>
