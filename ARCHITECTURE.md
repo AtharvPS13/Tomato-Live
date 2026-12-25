@@ -1,201 +1,286 @@
-# Backend layout
+# Tomato Live | Architecture
 
-The API and worker run the same Python image with different entry points.
-Caddy forwards requests to FastAPI. PostgreSQL owns the job queue, rider slots, orders and offers.
+[Project README](README.md) · [API guide](API_GUIDE.md) · [Deployment](deploy/README.md) · [AI usage](AI_USAGE.md)
+
+The central problem is coordinating a paid order with a rider who has available capacity. Matching must happen outside the HTTP request, and concurrent workers must agree on the same committed assignment. The design uses PostgreSQL as the authority for queues, orders and reservations, with PostGIS for nearby rider search.
+
+## Contents
+
+1. [System overview](#1-system-overview)
+2. [Domain and data model](#2-domain-and-data-model)
+3. [Order lifecycle and payment](#3-order-lifecycle-and-payment)
+4. [Rider dispatch](#4-rider-dispatch)
+5. [GPS ingestion and live tracking](#5-gps-ingestion-and-live-tracking)
+6. [Grounded AI support](#6-grounded-ai-support)
+7. [Overload and bonus features](#7-overload-and-bonus-features)
+8. [Deployment and security](#8-deployment-and-security)
+9. [Engineering trade-offs and limits](#9-engineering-trade-offs-and-limits)
+10. [Verification](#10-verification)
+
+## 1. System overview
 
 ```mermaid
-flowchart LR
-    Proxy[Caddy] --> API[FastAPI]
-    API --> DB[(PostgreSQL + PostGIS)]
-    Worker[Queue worker] --> DB
-    Prometheus -->|Scrape| API
+flowchart TD
+    Customer["Customer"] --> Web["React / TypeScript"]
+    Kitchen["Restaurant"] --> Web
+    Rider["Rider"] --> Web
+    Web -->|HTTPS and SSE| Proxy["Caddy"]
+    Judge["Evaluator / mock payment sender"] -->|HTTPS| Proxy
+    subgraph Backend["Render backend container"]
+        Proxy --> API["FastAPI"]
+        Worker["Async dispatch worker"]
+    end
+    subgraph Storage["Supabase PostgreSQL"]
+        DB[("Orders, queue, slots and GPS")]
+        Spatial["PostGIS"]
+        DB --- Spatial
+    end
+    API -->|Reads and writes| DB
+    Worker -->|Jobs and reservations| DB
+    DB -.->|LISTEN / NOTIFY| API
+    DB -.->|Wakeup hints| Worker
+    API -.->|Optional support calls| Gemini["Gemini"]
 ```
 
-## Startup
+Solid arrows indicate data access or an HTTP call. Dashed arrows indicate notification hints or optional interactions. The web client is optional and hosted separately. Both backend processes use the same Python image, while the database remains independent. Local Compose runs the same responsibilities as separate containers.
 
-Compose waits for the database and runs Alembic before starting either
-process. Only the migration container uses the database administrator
-account outside Postgres. The API and worker connect as the application role.
+| Module | Responsibilities |
+| --- | --- |
+| [api.py](tomato/api.py), [auth.py](tomato/auth.py), [accounts.py](tomato/accounts.py) | HTTP contracts, authenticated roles and ownership |
+| [orders.py](tomato/orders.py), [payments.py](tomato/payments.py) | Idempotent checkout, verified payment and order transitions |
+| [riders.py](tomato/riders.py) | Location validation and write batching |
+| [worker.py](tomato/worker.py), [dispatch.py](tomato/dispatch.py) | Queue claiming, slot matching, timeout handling and supply wakeups |
+| [tracking.py](tomato/tracking.py), [tracking_hub.py](tomato/tracking_hub.py) | Live snapshots, durable event replay and ETA |
+| [support.py](tomato/support.py), [support_model.py](tomato/support_model.py) | Owned order tools, delay classification and bounded model calls |
 
-The [evaluation release](deploy/README.md) places the proxy and both
-application processes under a single supervisor. A trusted external runner
-performs migrations. Only Caddy listens publicly. Readiness checks the
-database and the oldest successful tick from the four worker loops. A
-missing or stale tick makes readiness fail while liveness stays cheap.
+### Requirements and invariants
 
-## Dispatch
+- A paid order can be dispatched only after it reaches READY. The HTTP request records work and returns after commit.
+- At most one live offer per order and one live offer per physical rider slot. Pending offers count toward capacity.
+- An offer expires after 30 seconds. A rider with no trusted fix in the last 60 seconds is offline for matching.
+- A customer's stream and support answer expose only authorized data. Ineligible or unassigned riders cannot see foreign orders.
+- The paced workload is 100 riders, 300 orders in two minutes, and a READY-to-first-offer p95 below two seconds when supply is available.
 
-A restaurant moving a paid order to READY inserts the match job in the same
-transaction. Two worker loops claim due jobs with `FOR UPDATE SKIP LOCKED`,
-preferring older ready orders. Each claim calls `reserve_dispatch` once in
-PostgreSQL. It locks the order, ranks nearby fresh riders using PostGIS,
-locks one rider and repeats the lookup with a fresh snapshot. A changed
-result rolls back the candidate savepoint before another attempt. The
-worker keeps the job lock so it can record backoff if reservation fails.
+## 2. Domain and data model
 
-Pending and assigned offers hold a real slot. Partial unique indexes enforce
-one live offer per order and one per slot. Acceptance, expiry and cancellation
-lock the order before the rider and the exact offer. The database clock after
-lock acquisition decides if a rider is still online and within the deadline.
-A separate half-second sweep processes expired and offline pending offers.
-An assigned rider keeps the slot through pickup.
+PostgreSQL owns the durable state. Current positions are stored separately from order progress so GPS writes do not repeatedly update the same order row.
 
-With `ENABLE_IDLE_WAKEUPS` and migration 0012, one additional session
-subscribes to committed dispatch changes before scanning deadlines.
-Notifications contain no order data. The jobs, offers and supply tables
-remain authoritative. The listener schedules the earliest deadline and
-rescans within one second even if a signal is lost. Matching drains due
-work, checks for stale riders continue while offers are pending, and
-reconciliation remains periodic. A lost connection restores polling until
-LISTEN and a new scan succeed. Disabling the flag restores continuous polling.
+```mermaid
+erDiagram
+    ACTORS ||--o{ ORDERS : "customer or restaurant"
+    ACTORS ||--o{ RIDER_SLOTS : "capacity"
+    ACTORS ||--o| RIDER_LOCATIONS : "latest trusted fix"
+    ACTORS ||--o| DISPATCH_WAKEUPS : "supply signal"
+    ORDERS ||--o| ORDER_REQUESTS : "checkout deduplication"
+    ORDERS ||--o| PAYMENT_EVENTS : "verified receipt"
+    ORDERS ||--o{ ORDER_EVENTS : "versioned progress"
+    ORDERS ||--o| DISPATCH_JOBS : "match job"
+    ORDERS ||--o{ OFFERS : "attempt history"
+    RIDER_SLOTS ||--o{ OFFERS : "reservation history"
+```
 
-## Tracking
+| Relation | Important data and constraints |
+| --- | --- |
+| `actors` | UUID, role, enabled state, scope, restaurant pickup and rider capacity |
+| `orders` | Customer, restaurant, pickup, drop-off, total, payment status, lifecycle, version and saved ETA target |
+| `order_requests` | Primary key of customer and idempotency key; stores the input digest and original response |
+| `payment_events` | Unique provider event ID and unique order ID; amount, body digest, receipt outcome |
+| `rider_slots` | Composite key of rider ID and slot number; the maximum number of concurrently occupied slots |
+| `rider_locations` | One row per rider; indexed geography, server timestamp, revision and speed estimate |
+| `offers` | Order, rider, slot, state, attempt round, offer deadline and release time; history retained |
+| `dispatch_jobs` | Durable due work; partial unique index on live match jobs for a given order |
+| `dispatch_wakeups` | One coalesced availability signal per rider |
+| `order_events` | Primary key of order and version; timestamps, event kind and actor |
 
-Each API process uses one dedicated PostgreSQL LISTEN connection. Triggers
-publish an order ID on commit for a milestone or an assigned rider's fix.
-The API registers a watcher before reading its first snapshot. It batches
-up to 100 reads per query and verifies the active customer and ownership
-on each read. Waiting streams hold no database connections.
+Key schema: [orders and reservations](migrations/versions/0004_orders.py), [payments](migrations/versions/0005_payment_events.py), [locations](migrations/versions/0006_rider_locations.py), [wakeups](migrations/versions/0007_dispatch.py). The tracking view joins the current assignment and current GPS fix.
 
-Snapshots and history reads have separate queues and database queries.
-A dedicated two-connection pool isolates both readers from API writes.
-Each queue holds at most 512 requests. A lock wait times out after 250 ms,
-a statement after one second and a batch after 1.5 seconds including pool
-checkout. Each caller has a two-second limit including queue time. Token
-expiry can end a stream sooner without cancelling another subscriber's read.
-An established stream retries a failed read after 100 ms and 250 ms, using
-the last delivered version. Each retry checks ownership again.
+## 3. Order lifecycle and payment
 
-Each watcher has one wake flag. The API handling the stream fetches the
-latest position and replays durable milestones from the order version.
-A three-second check catches missed notifications and stale locations.
-Slow writes time out after five seconds. Clients resume with Last-Event-ID.
+Payment and order status are separate. A successful mock payment marks the order paid; the kitchen still needs to accept it.
 
-Under the rider location row lock, the database allows 100 metres of
-position error plus travel at 120 km/h since the last trusted fix.
-A larger jump needs a second reading 2 to 15 seconds later within the
-same distance allowance from that candidate. A held update consumes the
-sequence number without changing the published revision or waking streams.
+```mermaid
+stateDiagram-v2
+    [*] --> PLACED
+    PLACED --> ACCEPTED: Kitchen / paid only
+    ACCEPTED --> READY: Kitchen / queue job
+    READY --> PICKED_UP: Assigned rider
+    PICKED_UP --> DELIVERED: Assigned rider / release slot
+    PLACED --> CANCELLED: Authorized cancellation
+    ACCEPTED --> CANCELLED: Kitchen or admin
+    READY --> CANCELLED: Kitchen or admin
+    DELIVERED --> [*]
+    CANCELLED --> [*]
+```
 
-The order_tracking view exposes a fresh position only for assigned orders.
-The initial delivery target is saved at assignment. Estimates use spherical
-distance with a 1.25 route factor and start at 20 km/h. A speed sample
-between 3 and 60 km/h over 2 to 30 seconds has a 25% weight. A gap of
-60 seconds resets that estimate. The calculation has no traffic feed.
+The same customer and idempotency key return the stored creation response when the input digest matches. Changed input produces HTTP 409. Switching to READY writes the queue job in the same transaction as the order. Invalid transitions and wrong actors cannot bypass the transition function.
 
-## Overload and recovery
+The payment sender computes HMAC-SHA256 over the timestamp, a dot, and the original request bytes. The API verifies the signature and freshness of the timestamp, validates the amount against the order, and records one receipt under unique database constraints. A duplicate or conflicting confirmation cannot charge or accept the order twice. A late payment for a cancelled order is marked for reconciliation. The storefront's one-tap demo confirmation is limited to synthetic demo accounts.
 
-Supply waits retry after 0.5 to 1.5 seconds, 1 to 3 seconds, then 3 to 5
-seconds. A returning rider or released slot schedules one coalesced wakeup.
-Maintenance counts free slots and advances that many distinct nearby jobs,
-up to 20 per batch. It skips locked jobs before applying the limit. It
-materializes the signal IDs and the ordinary retry job IDs once per pass
-so a PostgreSQL rescan cannot spend the same allowance twice. Each
-match still checks eligibility. Regular GPS pings replace a single current
-fix and do not touch the dispatch queue.
+Relevant implementation: [transition and offer resolution](migrations/versions/0013_order_transition.py), [payment handler](tomato/payments.py), [idempotency examples](API_GUIDE.md#orders).
 
-SQL failures roll back to the handler savepoint. The existing job records
-the retry count and is quarantined after five failures. Lock contention and
-lack of riders do not use that budget. Process loss rolls back the claim.
-Maintenance checks for missing jobs every 15 seconds, skips quarantined work
-and warns about orders waiting longer than two minutes.
+## 4. Rider dispatch
 
-The API reserves four connections for general transactions and six for
-single-statement commands. Up to two distinct-rider GPS batches can write
-concurrently. The API acknowledges each fix only after commit. Migration
-0013 moves order transitions and offer resolution into PostgreSQL functions
-that run with the caller's privileges. API acceptance and worker expiry use
-the same order, rider and offer lock sequence and deadline checks.
+A READY order enters the queue. Two matching loops claim due jobs with `FOR UPDATE SKIP LOCKED`, so competitors can process other jobs instead of blocking behind one claimed row.
 
-Each worker process uses four connections across matching, expiry,
-maintenance and health probes. Both services need `ENABLE_EVAL=true` to
-dispatch synthetic orders. Normal and evaluation riders are ranked separately.
+```mermaid
+sequenceDiagram
+    participant K as Kitchen
+    participant A as Order API
+    participant D as PostgreSQL
+    participant W as Worker
+    participant R as Rider
+    K->>A: Mark paid order READY
+    A->>D: Update state and insert job
+    D-->>A: Commit
+    A-->>K: Updated order
+    W->>D: Claim due job, skip locked
+    W->>D: Lock order and rank eligible riders
+    W->>D: Lock rider, recheck best slot
+    alt Candidate remains valid
+        W->>D: Insert PENDING offer and commit
+        R->>A: Poll own offers
+        A-->>R: Offer ID and order ID
+        R->>A: Accept offer
+        A->>D: Lock order, rider, offer
+        alt Within deadline and eligible
+            D-->>A: ASSIGNED
+            A-->>R: Confirmed
+        else Deadline or eligibility lost
+            D-->>A: Release or resolve offer
+            A-->>R: 409 conflict
+        end
+    else Candidate changed or no supply
+        W->>D: Retry lookup or defer job
+    end
+```
 
-## Customer support
+### Selecting a rider
 
-The API scopes each read to an enabled customer, evaluation policy and
-owned order. One statement reads the tracking view, active match job and
-expired offer count at database time. No support request uses the SSE pool.
-The original estimate at assignment is the delivery target. A forecast
-indicates risk only if it slips even after allowing for minute rounding.
+1. Restrict to enabled riders in the same evaluation and demo scope as the kitchen. Only fixes newer than 60 seconds qualify.
+2. Use PostGIS `ST_DWithin` against the 3 km pickup radius. Check at least one unoccupied rider slot.
+3. Prioritize riders not yet tried in the current round, then spherical distance, then rider ID. Once cooling down is complete, previously tried riders may be eligible again.
+4. Lock the winning rider and repeat the lookup on a fresh snapshot. A changed rider or slot rolls back the candidate savepoint before retrying. Commit the offer, event and queue changes together.
 
-Gemini receives a canonical question. It must select the corresponding
-argument-free tool, `get_order_snapshot` or `explain_delay`. The server
-reads fresh data, returns only status, relative timing and evidence fields
-to the model, then checks authorization and reads again after the final
-response. The model may order the status and ETA sentences. The server
-writes every sentence. No database connection spans a provider wait.
+The complete reservation function is [reserve_dispatch](migrations/versions/0008_reserve.py); the scope-aware nearest-slot function is updated in [0014_storefront.py](migrations/versions/0014_storefront.py).
 
-Each process limits support to four concurrent model exchanges. Each
-exchange allows two calls in a shared three-second window bounded by token
-expiry. Excess requests and provider failures use the same local tools.
-Internal metrics count successful exchanges by tool, fallbacks by reason
-and observed delay codes without order or customer labels.
+### Why double assignment is prevented
 
-## Optional request limits
+| Guard | Protection |
+| --- | --- |
+| Queue lock | A worker owns one claimed job; another matching loop skips it. |
+| Order lock | Accept, cancel and rematch cannot change the same order independently. |
+| Rider lock and second ranking | Capacity and the candidate are checked after the lock is acquired. |
+| Two partial unique indexes | One live offer per order, and one per rider slot, enforced by the database even if application logic races. |
+| Shared lock sequence | Acceptance and expiry lock order, rider, then offer. |
 
-With `ENABLE_RATE_LIMITS=true`, the API debits a login bucket before the
-account lookup and Argon2 verification. Caddy overwrites X-Tomato-Client-IP
-with its socket peer. Compose disables Uvicorn forwarding and configures
-`LOGIN_PROXY=proxy`. The API checks that name against the TCP peer on each
-login, so a recreated proxy need not keep its old address. Unrecognized
-peers, malformed addresses and failed DNS lookups use the socket address.
-Behind another NAT or gateway, clients sharing an address share a budget.
+Both PENDING and ASSIGNED offers consume the same physical slot. If the rider has two slots, the rider can hold two live offers in total. Database clock time is checked **after** acquiring locks, so an acceptance delayed until after expiry cannot succeed. Duplicate acceptance of the same still-assigned offer returns the original IDs. The slot stays occupied through pickup and is freed by delivery, permissible cancellation or revocation.
 
-Support debits a separate customer-ID bucket after verifying ownership and
-question type, before either the local answer or the provider exchange. The
-four provider slots remain independent. Only successful debits refresh the
-idle timer. Each table retains at most 4,096 identities. On access it forgets
-idle entries after one full refill window. At capacity a new identity must
-retry when the oldest entry can expire. The counters use monotonic time, live
-in one API process and reset on restart. Replicas would need shared counters.
+## 5. GPS ingestion and live tracking
 
-## Optional two-drop routes
+```mermaid
+flowchart TD
+    GPS["Rider fix every 5 seconds"] --> Validate["Authenticate and validate"]
+    Validate --> Batch["Coalesce distinct rider writes"]
+    Batch --> Screen{"Trusted fix?"}
+    Screen -->|Yes| Current["Replace latest position"]
+    Screen -->|Suspect jump| Hold["Hold candidate for confirmation"]
+    Hold -->|Second consistent fix| Current
+    Current --> DB[("Location row + revision")]
+    DB -->|Committed hint| Hub["Tracking hub"]
+    DB -->|Indexed spatial read| Worker["Dispatch worker"]
+    Hub -->|Owned snapshot and ETA| SSE["Customer SSE"]
+```
 
-`ENABLE_ROUTE_BATCHING` enables a read-only lateral join on the API. The
-rider view, tracking batch and support query use the same route calculation.
-A third active assignment disqualifies the pair. Offers still awaiting a
-decision do not count. Both acceptances must precede either pickup, and
-both restaurant IDs and pickup points must agree.
+For 100 riders with five-second updates, the average is 20 fixes per second. Synchronized pings can arrive as bursts. The API coalesces distinct rider fixes, allows up to two GPS batches concurrently, and acknowledges after commit. The geography index narrows pickup-radius queries. Normal movement replaces current state without retaining location history.
 
-The planner compares the two outbound paths using three spherical PostGIS
-distances. It requires at least 10% savings against separate outbound trips
-and at most three extra minutes per customer, including a minute at the
-first stop. It ranks feasible paths by metres, maximum delay and first order
-ID. Planning uses the fixed 1.25 factor and 20 km/h. A moving GPS fix can
-change the forecast without reversing the stops.
+The location guard uses an allowance of 100 metres plus travel at up to 120 km/h since the last trusted fix. A jump beyond that needs a consistent confirmation 2 to 15 seconds later. Held fixes retain the old trusted timestamp and revision, so they cannot keep an otherwise offline rider eligible.
 
-Until both pickups, the forecast includes the approach and one two-minute
-handoff. Then it starts at the current rider fix. A second drop includes
-the first drop and its service minute. Live speed and GPS freshness still
-apply. Tracking and support select only the customer's own ETA. The stored
-delivery target stays unchanged. An ETA change wakes the output on the
-next read, including the three-second fallback when only a companion
-changed. It adds no history entry or SSE cursor. With the switch off the
-queries omit the route join entirely.
+### SSE delivery and reconnect
 
-## Optional surge-aware retries
+The tracking hub subscribes to committed PostgreSQL notifications, registers a watcher before the initial read, and fetches authorized snapshots in batches of up to 100. Subscribers wait without holding database connections. Each watcher coalesces wakeups; order milestones are durable in `order_events`, and GPS has a separate revision. Reconnection uses `Last-Event-ID` to recover milestones. A three-second fallback catches missed notifications and stale locations.
 
-`ENABLE_SURGE_WAKEUPS` changes worker maintenance only. When signals are due,
-the worker checks up to 20 riders for free slots and fresh GPS. Each contributes
-up to eight of the oldest unlocked, delayed `NO_SUPPLY` jobs in its evaluation
-scope within 3 km. A bounded look at the first 64 READY orders avoids scanning
-a dense hotspot repeatedly. The partial GiST index on READY pickup points
-supports filling a short sample in a less busy area.
+At 60 seconds without a trusted fix, the snapshot marks GPS stale and suppresses coordinates and the ETA. Delivery and cancellation stop live location exposure. An existing accepted assignment remains assigned if GPS goes offline.
 
-The query deduplicates jobs and counts sampled demand per pickup and scope.
-For each job it considers every reachable waking rider. Local pressure is
-sampled demand divided by their free slots. Older one-second bands win first.
-Within a band, fewer rider alternatives win, then greater pressure, earlier
-READY time and lower job ID. For otherwise equal choices the worker spends
-the allowance of the rider with fewer reachable jobs first, then lower rider
-ID. Each step consumes one allowance and advances one distinct job, up to 20.
-Overlapping samples can yield fewer jobs than slots. The usual retry deadlines
-still apply to jobs outside the sample.
+### ETA
 
-The optional query runs under a 50 ms statement timeout in a savepoint. A
-database error rolls back that pass and retries the original pooled wakeup
-in the same transaction, preserving the probe. A broken database connection
-uses the worker's existing retry path. Both policies change only the job's
-`run_at` and consume signals. Neither one chooses a final rider or changes a
-price, reservation, cooldown or expiry.
+The saved target at assignment uses a spherical distance estimate with a 1.25 route factor and an initial reference speed of 20 km/h. Moving samples between 3 and 60 km/h over 2 to 30 seconds receive a 25% weight in the smoothed speed. A 60-second gap clears the estimate. Before pickup the remaining distance includes both legs and a handoff allowance; after pickup only the remaining delivery leg applies. This is a geographic estimate without a live road-traffic feed.
+
+See [GPS validation](migrations/versions/0010_location_guard.py), [tracking schema](migrations/versions/0009_tracking.py) and [SSE contract](API_GUIDE.md#live-tracking).
+
+## 6. Grounded AI support
+
+```mermaid
+flowchart TD
+    Q["Where is my order? / Why is it late?"] --> Own{"Authorized order?"}
+    Own -->|No| Deny["403"]
+    Own -->|Yes| Tool["get_order_snapshot / explain_delay"]
+    Tool --> Read[("Order, tracking and dispatch evidence")]
+    Tool -.->|When configured| Gemini["Gemini tool selection"]
+    Gemini -.->|Validated response| Tool
+    Read --> Render["Server renders grounded answer"]
+    Render --> Result["Status, ETA, delay code"]
+```
+
+The tool reads current committed data scoped to an enabled customer and the customer's own order. The model receives a canonical question and limited evidence fields. A model response must match the supported tool and is checked against a fresh authorized read. The backend constructs the sentences from verified facts, so arbitrary model text cannot invent a status.
+
+Provider exchanges are bounded to four concurrent requests and a shared three-second window per exchange. No database connection waits on a model call. Missing keys, timeouts or invalid tool calls fall back to the local tools. Operational delay counters distinguish stale location, unavailable riders, expired offers and unknown causes without exposing customer identifiers.
+
+[Support implementation](tomato/support.py) · [model adapter](tomato/support_model.py) · [support tests](tests/test_support.py)
+
+## 7. Overload and bonus features
+
+When there is insufficient supply, jobs remain READY and back off across 0.5 to 1.5, 1 to 3 and 3 to 5 second windows. A rider returning online or releasing a slot creates a coalesced availability hint. Maintenance advances at most 20 distinct waiting jobs per pass, bounded by the free slots it observes. Matching always rechecks eligibility.
+
+| Failure | Recovery |
+| --- | --- |
+| Worker stops mid-claim | Database transaction rolls back; job stays durable. |
+| Lock timeout or competing change | Retry with bounded backoff without consuming the technical fault budget. |
+| Handler failure | Roll back the savepoint, keep the claim, record the attempt; quarantine after five failures. |
+| Missing job | Periodic reconciliation checks READY orders without a job or live offer every 15 seconds. |
+| Lost notification | Idle-aware worker rescans within one second or falls back to polling; SSE rereads within three seconds. |
+
+### Bonus policies
+
+- **Surge-aware wakeups.** With `ENABLE_SURGE_WAKEUPS`, scan a bounded sample of reachable waiting jobs. Advance older jobs first, then those with fewer rider alternatives and higher local pressure. Consume at most the observed free-slot allowance. A 50 ms optional query budget allows fallback to ordinary wakeups. No change to final reservation or prices.
+- **Two-order routes.** With `ENABLE_ROUTE_BATCHING`, suggest a compatible route for two accepted orders sharing the same pickup and restaurant before either pickup. Require at least 10% modeled distance savings and at most three extra minutes per customer. Keep each customer's tracking and ETA private. It is a read-only guide over existing assignments.
+- **Rate limits.** With `ENABLE_RATE_LIMITS`, bound login attempts per address and support queries per verified customer. Return 429 and a retry hint. Separate budgets leave GPS, orders, payment and offer acceptance outside these optional limits. In-memory counters reset on restart and need a shared implementation before API replication.
+
+## 8. Deployment and security
+
+The [deployment guide](deploy/README.md) specifies the release image, database migration, connection settings and rollback. The public web client is hosted on Cloudflare Workers; Caddy is the only public listener in the Render backend container. Use the Supabase session endpoint over verified TLS for transactional access and LISTEN subscriptions.
+
+Startup applies migrations with an administrative identity outside the runtime. The API and worker use a restricted application role. No database credentials, JWT signing keys or payment secrets are shipped to the browser. The evaluator hook and demo store are opt-in and isolated by actor scope. The liveness route stays cheap; readiness checks dependencies and, in the supervised release, worker progress.
+
+### Resource boundaries
+
+| Resource | Bound |
+| --- | --- |
+| General API database transactions | Four connections |
+| Single-statement command pool | Six connections |
+| Tracking readers | Dedicated two-connection pool, bounded snapshot/history requests |
+| Worker | Four database connections across matching, sweep and maintenance, plus optional notification listener |
+| Model support | Four model exchanges; time-bounded fallback |
+
+The API limits tracking lock waits and statement time, times out slow writes and checks token expiry. The separate read pool prevents a tracking burst from consuming every write connection. Production observability can collect internal metrics, queue age, resource usage and fallback counts without exposing the metrics route publicly.
+
+## 9. Engineering trade-offs and limits
+
+| Decision | Rationale and trade-off |
+| --- | --- |
+| Postgres queue and PostGIS | One transaction boundary simplifies dispatch correctness and durable retries. GPS and matching share database resources, so indexes, short transactions and connection limits matter. |
+| No separate Redis or message broker | Reduces hosting requirements and avoids coordinating two sources of truth for capacity. At much greater scale, measure contention before introducing a separate location cache or broker. |
+| Nearest-rider distance | Fast and reproducible without paid routing calls. It cannot predict traffic or road restrictions; the ETA is an estimate. |
+| Physical slots | Enforces capacity in the database. An unaccepted offer temporarily occupies a slot until its expiry. |
+| SSE and notifications | Efficient for one-way tracking and durable milestone replay. Intermediate GPS fixes may be coalesced and connections require limits. |
+| Single supervised backend container | Keeps deployment affordable and simple for a standalone evaluation. The API and worker can run separately as load grows; the free deployment is not a multi-region availability guarantee. |
+
+At the stated workload, mean order arrival during the paced run is 2.5 orders per second and average GPS ingestion is 20 fixes per second. These are calculations from the evaluation profile, not the claimed capacity of the city-wide system. A larger rollout would require hosted measurements, database load analysis, and possible independent geographic and worker scaling.
+
+## 10. Verification
+
+- [Dispatch races](tests/test_dispatch.py) test simultaneous acceptance, expired offers, lock waits, rechecking a changed rider and recovery after worker failure.
+- [Reservation audit](tests/reservations.py) checks capacity and historical overlap independently of the final order count.
+- [Load driver](tests/dispatch_load.py) exercises 300 orders, 100 moving riders and 30 SSE observers. Paced and saturation results are separated.
+- [Backend CI](https://github.com/AtharvPS13/Tomato-Live/actions/workflows/ci.yml) and [release rehearsal](.github/workflows/rehearsal.yml) provide repeatable evidence.
+
+Start with the [README walkthrough](README.md#walkthrough) and use the [API and testing guide](API_GUIDE.md) to reproduce the flow. For the walkthrough discussion, focus on the two unique indexes, the deadline check after locking, and the indexed, batched current-location writes.
