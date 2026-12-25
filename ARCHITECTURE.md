@@ -253,11 +253,19 @@ When there is insufficient supply, jobs remain READY and back off across 0.5 to 
 - **Two-order routes.** With `ENABLE_ROUTE_BATCHING`, suggest a compatible route for two accepted orders sharing the same pickup and restaurant before either pickup. Require at least 10% modeled distance savings and at most three extra minutes per customer. Keep each customer's tracking and ETA private. It is a read-only guide over existing assignments.
 - **Rate limits.** With `ENABLE_RATE_LIMITS`, bound login attempts per address and support queries per verified customer. Return 429 and a retry hint. Separate budgets leave GPS, orders, payment and offer acceptance outside these optional limits. In-memory counters reset on restart and need a shared implementation before API replication.
 
+### Private delivery confirmation
+
+When `ENABLE_HANDOFF_CODE=true`, the customer can retrieve a private ten-character code only after pickup. The code is derived from a domain-separated HMAC of the order ID, is never stored or included in tracking, and expires with the eligible order state. The assigned rider supplies it in the DELIVERED transition. An invalid code cannot mutate an order; the existing transactional function still checks ownership and state and releases the slot exactly once. This adds no matching or GPS work. See [delivery confirmation](docs/DELIVERY_CONFIRMATION.md).
+
+### Dispatch health
+
+An enabled persistent administrator can request `GET /api/admin/dispatch-health` for one regular, demo or evaluation scope. A read-only snapshot counts online and offline riders, real slot availability, pending/assigned offers and queued/quarantined jobs without exposing order identifiers or coordinates. One snapshot per API process can run at a time, with a 500 ms statement deadline and a two-second database-operation budget. Matching never waits for this report. See [operator API](docs/DISPATCH_HEALTH.md).
+
 ## 8. Deployment and security
 
 The [deployment guide](deploy/README.md) specifies the release image, database migration, connection settings and rollback. The public web client is hosted on Cloudflare Workers; Caddy is the only public listener in the Render backend container. Use the Supabase session endpoint over verified TLS for transactional access and LISTEN subscriptions.
 
-Startup applies migrations with an administrative identity outside the runtime. The API and worker use a restricted application role. No database credentials, JWT signing keys or payment secrets are shipped to the browser. The evaluator hook and demo store are opt-in and isolated by actor scope. The liveness route stays cheap; readiness checks dependencies and, in the supervised release, worker progress.
+Apply migrations on a trusted runner with an administrative identity before promoting a new runtime image. Schema 0015 adds the GPS-derived pickup speed columns and replaces the slot-ranking function; the runner checks the existing revision and encrypts a backup before applying it. The API and worker use a restricted application role. No database credentials, JWT signing keys or payment secrets are shipped to the browser. The evaluator hook and demo store are opt-in and isolated by actor scope. The liveness route stays cheap; readiness checks dependencies and, in the supervised release, worker progress.
 
 ### Resource boundaries
 

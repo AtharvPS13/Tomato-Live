@@ -38,8 +38,8 @@ When food is ready, Tomato Live finds an available rider nearby, reserves a deli
 
 1. **Customer:** select Tawa House, add dishes, place the order and choose **Payment done**.
 2. **Kitchen:** open the new ticket and accept it. Wait until the rider is online, then select **Mark ready**.
-3. **Rider:** select **Go online**, keep the window visible, accept the incoming offer within 30 seconds, confirm pickup and mark delivered.
-4. **Customer:** follow the order on the tracking screen, ask about its status or delay, and revisit the receipt.
+3. **Rider:** select **Go online**, keep the window visible, accept the incoming offer within 30 seconds, confirm pickup, enter the customer's delivery confirmation code if required, and mark delivered.
+4. **Customer:** follow the order on the tracking screen, ask about its status or delay, reveal the delivery confirmation code after pickup if enabled, and revisit the receipt.
 
 [Full web walkthrough and all kitchen logins](web/README.md#try-the-complete-ordering-demo)
 
@@ -98,9 +98,15 @@ All items below have implementations in the repository. Optional features are co
 
 The default switches are off. Set the relevant values in `.env` and recreate the affected services. See [configuration](.env.example) and [release qualification](deploy/README.md).
 
-### Additional pickup ranking
+### Additional features
 
-Enable `ENABLE_PICKUP_ETA=true` in the worker to rank nearby riders using a conservative estimate of pickup time from recent GPS fixes. Nearest-first remains the default. See the [pickup ranking guide](API_GUIDE.md#optional-pickup-time-ranking) and [load evidence](https://github.com/AtharvPS13/Tomato-Live/pull/33). This uses no live road traffic feed.
+| Feature | Configuration | Implementation |
+| --- | --- | --- |
+| GPS-based pickup-time ranking | `ENABLE_PICKUP_ETA=true` (worker), schema 0015 | [Pickup ranking guide](API_GUIDE.md#optional-pickup-time-ranking), [qualification evidence](https://github.com/AtharvPS13/Tomato-Live/pull/33). Estimates approach time from recent reliable GPS fixes, not live traffic. |
+| Private delivery confirmation | `ENABLE_HANDOFF_CODE=true` (API) | [Customer/rider walkthrough](docs/DELIVERY_CONFIRMATION.md), [integration tests](tests/test_handoff.py). Only the customer sees an order-specific code after pickup. |
+| Dispatch health | Admin bearer token | [Operator API](docs/DISPATCH_HEALTH.md), [integration tests](tests/test_operations.py). Scope-isolated counters for online supply, reservations and queue pressure. |
+
+Optional flags default to false in configuration. The hosted demo can enable the two optional features separately; use the original settings for the isolated automated evaluator.
 
 ## Run locally
 
@@ -159,10 +165,12 @@ The backend exposes OpenAPI at `/docs`. All protected requests use the appropria
 | `POST /api/riders/{id}/offers/{offerId}/accept` | Claim the offered slot |
 | `GET /api/orders/{id}/track` | Subscribe via SSE |
 | `POST /api/payments/webhook` | Verify and record a signed mock payment |
+| `GET /api/orders/{id}/handoff` | Reveal the private code after pickup (if enabled) |
+| `GET /api/admin/dispatch-health` | Inspect aggregate live dispatch diagnostics (admin only) |
 | `POST /api/support/ask` | Ask about an owned order or a delay |
 | `POST /api/eval/actors` | Create synthetic actors when evaluation mode is enabled |
 
-For automated judging, use an isolated synthetic service with `ENABLE_EVAL=true` in both the API and worker. Set the payment webhook secret to the competition's provided test value in the hosting environment. Keep `ENABLE_PICKUP_ETA=false` for the nearest-rider evaluation contract.
+For automated judging, use an isolated synthetic service with `ENABLE_EVAL=true` in both the API and worker. Set the payment webhook secret to the competition's provided test value in the hosting environment. Keep `ENABLE_PICKUP_ETA=false` and `ENABLE_HANDOFF_CODE=false` for the original nearest-rider and delivery-transition evaluation contract.
 
 ```bash
 curl -X POST http://localhost:8080/api/eval/actors \
