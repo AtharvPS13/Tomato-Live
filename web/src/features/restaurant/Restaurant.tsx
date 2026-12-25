@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { Check, ChefHat, CookingPot, HandPlatter, RefreshCw, ArrowLeft } from 'lucide-react'
 import { Busy, Cancel, Notice, Receipt, stage } from '../../shared/ui'
 import { denied, failure, RequestError, type Client, type Order } from '../../api/client'
+import { Parcel } from '../../shared/Parcel'
 import Orders from '../../shared/Orders'
 const notes = {
   PLACED: 'Check the payment and accept when the kitchen can start.',
@@ -136,6 +137,7 @@ function Kitchen({
                 <p>{unpaid ? 'You can accept once payment is confirmed.' : notes[order.status]}</p>
               </div>
             </div>
+            {['ACCEPTED', 'READY'].includes(order.status) && <Parcel id={order.id} kitchen />}
             <Notice message={error} />
             {next && (
               <button

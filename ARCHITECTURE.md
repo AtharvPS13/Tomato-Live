@@ -327,3 +327,14 @@ The two-second gate uses the first row. For each paid, delivered order the audit
 The API, worker and Caddy shared 0.1 vCPU and 512 MiB. A separate PostgreSQL 17 / PostGIS container used schema 0015. Both idle and surge wakeups were enabled. The run used deterministic support responses with no external Gemini call. Route savings are estimates, and the paced workload does not establish saturation capacity, cold-start time under traffic or hosted Render-to-Supabase latency.
 
 **Reproduce the run.** In [Release rehearsal](https://github.com/AtharvPS13/Tomato-Live/actions/workflows/rehearsal.yml), select the `qualification/final-all-features` branch at `5b69368` and choose `mixed`. That branch runs one all-feature trial. The [pinned runner](https://github.com/AtharvPS13/Tomato-Live/blob/5b693683210f990c07b97badcddaab16ccb52b77/deploy/qualify.sh) and [load driver](https://github.com/AtharvPS13/Tomato-Live/blob/5b693683210f990c07b97badcddaab16ccb52b77/tests/dispatch_load.py) document the exact workload. The default branch's mixed profile runs a different comparison series.
+
+### Parcel privacy
+
+| Stage | What the rider can access |
+| --- | --- |
+| Pending offer | Offer ID and order ID |
+| Accepted | Matching parcel label, restaurant and optional stop order with detour estimates |
+| Picked up | The fixed checkout pin for that parcel on explicit request |
+| Released, cancelled or delivered | No further pin reads |
+
+The [pin query](tomato/riders.py) checks the authenticated rider, active reservation and pickup state in one database statement. The public label derives from a random order ID and is separate from the secret delivery confirmation code. The kitchen needs the basket to prepare food. Rider ticket reads omit the basket contents. Route calculations retain both coordinates inside PostgreSQL and return guidance without customer pins. No customer phone location is requested.

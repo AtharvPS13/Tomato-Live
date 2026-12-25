@@ -265,7 +265,11 @@ async def read_order(
         row["rider_id"],
     ):
         raise HTTPException(403, "Access denied")
-    return Ticket.model_validate(row)
+    ticket = Ticket.model_validate(row)
+    if actor.role == Role.RIDER:
+        # Basket lines belong to the kitchen and customer, not the courier.
+        ticket.basket = None
+    return ticket
 
 
 class HandoffCode(BaseModel):

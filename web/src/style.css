@@ -1838,3 +1838,24 @@ dialog {
     margin-inline: 14px;
   }
 }
+
+.parcel-label {
+  display: grid;
+  gap: 0.45rem;
+  padding: 0.85rem 1rem;
+  border: 1px dashed var(--green);
+  border-radius: 12px;
+  background: #f5faf5;
+}
+.parcel-label strong {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  color: var(--green);
+  font-size: 0.85rem;
+}
+.parcel-label code {
+  font-size: clamp(0.9rem, 3.7vw, 1.1rem);
+  font-weight: 700;
+  overflow-wrap: anywhere;
+}

@@ -18,9 +18,12 @@ import {
   type Client,
   type Order,
   type Point,
+  type RoutePlan,
   type Schema,
 } from '../../api/client'
 import { Busy, CopyRef, Notice, clock, ref } from '../../shared/ui'
+import { Parcel } from '../../shared/Parcel'
+import { DeliveryPin } from './DeliveryPin'
 import { Inbox } from './Inbox'
 import { useSimulator } from './useSimulator'
 function GPS({ gps }: { gps: ReturnType<typeof useSimulator> }) {
@@ -90,7 +93,7 @@ export default function Rider({ client }: { client: Client }) {
     [busy, start] = useState(''),
     [error, show] = useState(''),
     [success, report] = useState('')
-  const [route, plan] = useState<Schema['Route']>(),
+  const [route, plan] = useState<RoutePlan>(),
     [refresh, again] = useState(0),
     [routeError, warn] = useState('')
   useEffect(() => {
@@ -319,9 +322,14 @@ export default function Rider({ client }: { client: Client }) {
                     <CopyRef id={job.id} />
                   </div>
                   {job.restaurant && <strong>{job.restaurant}</strong>}
+                  <Parcel id={job.id} />
+                  {pickup ? (
+                    <small>The delivery pin unlocks once you confirm pickup.</small>
+                  ) : (
+                    <DeliveryPin client={client} id={job.id} />
+                  )}
                   {stop && (
                     <p>
-                      <span className="pin">{pin(stop.delivery)}</span> ·{' '}
                       {stop.added_minutes
                         ? stop.added_minutes.toFixed(1) + ' extra min'
                         : 'No detour'}

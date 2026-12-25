@@ -2,6 +2,9 @@ import type { components } from './schema'
 export type Schema = components['schemas']
 export type Order = Schema['Order'] &
   Partial<Pick<Schema['Ticket'], 'basket' | 'demo' | 'placed_at'>>
+export type RoutePlan = Omit<Schema['Route'], 'stops'> & {
+  stops: Pick<Schema['Stop'], 'order_id' | 'added_minutes'>[]
+}
 export type Actor = Schema['Actor']
 export type Point = Schema['Point']
 export const origin = import.meta.env.VITE_API_BASE_URL ?? 'http://localhost:8080'
@@ -168,8 +171,11 @@ export class Client {
   accept(id: string) {
     return this.call<Schema['Offer']>(this.rider + '/offers/' + id + '/accept')
   }
+  deliveryPin(id: string, signal: AbortSignal) {
+    return this.call<Point>(this.rider + '/assignments/' + id + '/pin', undefined, signal)
+  }
   route(signal: AbortSignal) {
-    return this.call<Schema['Route']>(this.rider + '/route', undefined, signal)
+    return this.call<RoutePlan>(this.rider + '/route', undefined, signal)
   }
   async locate(point: Point, signal: AbortSignal) {
     const scope = AbortSignal.any([this.signal, signal, AbortSignal.timeout(10000)])

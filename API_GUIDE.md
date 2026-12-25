@@ -206,7 +206,8 @@ curl -H "Authorization: Bearer $RIDER_TOKEN" \
 
 Only that rider can read the result. Two compatible assignments at one
 restaurant return a common `pickup` pin and two ordered `stops`, each with
-`order_id`, `delivery` and estimated `added_minutes`. The pickup becomes
+`order_id` and estimated `added_minutes`. Delivery coordinates are available
+only through the [private pin endpoint](#private-parcel-handoff). The pickup becomes
 null once both orders are picked up. `outbound_metres` and `saved_metres`
 compare the planned path with separate direct trips from the pickup.
 For example, two stops 2 and 2.4 km away in the same direction give
@@ -430,3 +431,25 @@ docker compose down
 
 Use the default disabled evaluation mode for the regular test suite so the
 background worker leaves synthetic orders to the individual tests.
+
+### Private parcel handoff
+
+The kitchen writes only the parcel label shown on an accepted or ready
+ticket. The same label appears on the customer's ticket and the accepted
+rider job. Format the last 12 hexadecimal characters of the order UUID as
+`TL-XXXX-XXXX-XXXX` in uppercase. This public reference grants no access.
+If labels collide, match the full order ID in the app. Never write a
+delivery confirmation code on the bag.
+
+After confirming pickup, the assigned rider may call
+`GET /api/riders/{rider_id}/assignments/{order_id}/pin`. The response
+contains only the latitude and longitude supplied at checkout, for example
+`{"lat":18.51,"lng":73.87}`. It is marked private and non-cacheable.
+The server returns 403 for a different assignment, an unknown order, an
+uncollected parcel or a released reservation. A two-stop plan never embeds
+either pin. Fetch each separately when needed.
+
+The app hides the point after one minute, when the tab becomes hidden,
+when disconnected, or when the job leaves the screen. The point can still
+identify a building. These controls limit disclosure and cannot erase
+a location somebody has already seen.

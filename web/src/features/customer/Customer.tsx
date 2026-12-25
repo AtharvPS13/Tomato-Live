@@ -14,6 +14,7 @@ import { track } from '../../api/stream'
 import { Busy, Cancel, Notice, money } from '../../shared/ui'
 import { Connection, Heading, Help, Plot, TicketPanel } from './Tracking'
 import { initial, present, reducer, terminal } from './state'
+import { Parcel } from '../../shared/Parcel'
 import Orders from '../../shared/Orders'
 import { Menu, Storefront } from './Storefront'
 
@@ -222,6 +223,10 @@ function Create({
               </label>
             </div>
           </details>
+          <small>
+            Your parcel carries a label instead of your name. Only the assigned rider can
+            open this fixed delivery pin after pickup. Your phone location stays private.
+          </small>
           <div className="row cart-total" aria-live="polite">
             <span>{shop ? count + ' item' + (count === 1 ? '' : 's') : 'Test amount in INR'}</span>
             <strong>{safe || shop ? money(amount) : '—'}</strong>
@@ -413,6 +418,7 @@ function Delivery({
           )}
         </article>
         <TicketPanel ticket={ticket}>
+          {!terminal(order.status) && <Parcel id={order.id} />}
           {order.status === 'PICKED_UP' && <Handoff key={order.id} client={client} id={order.id} />}
           <Help
             sample={false}

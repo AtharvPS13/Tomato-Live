@@ -201,3 +201,28 @@ async def assignments(rider: OwnRider, db: Database, response: Response) -> list
             {"rider": rider},
         )
         return [Assignment.model_validate(row) for row in rows.mappings()]
+
+
+@router.get("/assignments/{order_id}/pin")
+async def delivery_pin(order_id: UUID, rider: OwnRider, db: Database, response: Response) -> Point:
+    """Return the fixed checkout point only during this rider's delivery leg."""
+    response.headers["Cache-Control"] = "private, no-store"
+    async with db.connect() as conn:
+        row = (
+            (
+                await conn.execute(
+                    text("""
+                SELECT ST_Y(o.dropoff::geometry) AS lat, ST_X(o.dropoff::geometry) AS lng
+                FROM offers f JOIN orders o ON o.id=f.order_id
+                WHERE f.order_id=:order AND f.rider_id=:rider AND f.state='ASSIGNED'
+                    AND o.status='PICKED_UP'
+            """),
+                    {"order": order_id, "rider": rider},
+                )
+            )
+            .mappings()
+            .one_or_none()
+        )
+    if row is None:
+        raise HTTPException(403, "Access denied")
+    return Point.model_validate(row)
