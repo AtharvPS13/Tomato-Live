@@ -145,7 +145,7 @@ The allowlist in deploy/migrate.py must include every application relation
 and function when adding future migrations. It rejects shared schemas.
 The runtime search path is specific to the database.
 Apply revision `0015` before starting the new API or worker. Readiness checks
-the storefront columns and previous runtime functions. Keep the default
+the storefront columns, pickup speed column and runtime functions. Keep the default
 `ENABLE_DEMO_STORE=false` on regular services. On a dedicated synthetic demo,
 opt in with `ENABLE_DEMO_STORE=true` in the Render API environment. Keep
 `ENABLE_EVAL=false`. Startup creates missing demo accounts and their rider slots.
@@ -177,9 +177,9 @@ Verify migration revision, ownership, counts, payments, slot history and
 private tracking before considering any data recovery. Do not overwrite
 a submitted database.
 
-### Apply revision 0014 in GitHub Actions
+### Apply revision 0015 in GitHub Actions
 
-Use this workflow for the already-initialized Tomato Live database at `0013`.
+Use this workflow for the already-initialized Tomato Live database at `0014`.
 In the private repository, open **Settings → Secrets and variables → Actions →
 New repository secret**. Add the following five secrets.
 
@@ -191,13 +191,13 @@ New repository secret**. Add the following five secrets.
 | `TOMATO_BACKUP_GPG_PUBLIC_KEY` | The ASCII-armored public key used for your first backup. In Kleopatra, select your certificate and choose **Export**, or run `gpg --armor --export FULL_FINGERPRINT`. Paste the whole `PGP PUBLIC KEY BLOCK`. Keep the private key on your trusted machine. |
 | `TOMATO_BACKUP_GPG_FINGERPRINT` | The same full primary fingerprint used for the first backup. Copy it from your certificate details or `gpg --list-secret-keys --fingerprint`. |
 
-Once the workflow is on `main`, open **Actions → Migrate Tomato Live to 0014 →
+Once the workflow is on `main`, open **Actions → Migrate Tomato Live to 0015 →
 Run workflow**. Choose `main`, then type the same owner target from Supabase.
-The workflow requires `0013`, verifies the connection and recipient, and uploads
-an encrypted pre-migration dump before applying `0014`. Download the
-`tomato-before-0014` artifact from the run summary. GitHub retains it for seven
+The workflow requires `0014`, verifies the connection and recipient, and uploads
+an encrypted pre-migration dump before applying `0015`. Download the
+`tomato-before-0015` artifact from the run summary. GitHub retains it for seven
 days. Keep the downloaded encrypted dump and your recovery key. Look for
-`0014 (head)` in the last step. Remove the temporary owner password secret after
+`0015 (head)` in the last step. Remove the temporary owner password secret after
 the run and proceed to the Render API release separately.
 
 This job uses a standard Linux runner with a 12-minute timeout. Use your
@@ -236,6 +236,7 @@ release rehearsal workflows use disposable databases.
 | ENABLE_EVAL | Default false. Set true for isolated synthetic judging on both processes |
 | ENABLE_IDLE_WAKEUPS | True in Blueprint after 0012. Default false in local Compose |
 | ENABLE_RATE_LIMITS | False until a verified ingress chain distinguishes independent IPs and rejects spoofing. Current Caddy uses the socket peer only |
+| ENABLE_HANDOFF_CODE | API only. Default false. Enable for the synthetic demo after deploying the matching web client. Keep false on an isolated evaluator. |
 | ENABLE_PICKUP_ETA | Worker only. Default false. Qualify `--slow-fleet` with the flag on before enabling; disable and recreate to restore distance matching. |
 | ENABLE_ROUTE_BATCHING, ENABLE_SURGE_WAKEUPS | Initially false. Test separately and together before enabling |
 | GEMINI_API_KEY, GEMINI_MODEL | Omit key for tests. Optional API-only secret after free eligibility is verified. Default gemini-3.1-flash-lite |
@@ -280,5 +281,5 @@ Disable a regressing flag, restart the same service and verify a paid synthetic
 delivery with replay and slot release. Turning off idle wakeups restores
 frequent polling. Watch transfer immediately. If needed roll back to the last
 compatible image at the same URL, checking saved settings and secrets.
-Migrations 0012 and 0013 are additive. Leave them in place on binary rollback. Never
+Migrations 0012 through 0015 are additive. Leave them in place on binary rollback. Never
 downgrade a live database blindly. Keep the website rollback independent.

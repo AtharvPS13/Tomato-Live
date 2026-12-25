@@ -24,7 +24,7 @@ lists all six kitchens. Each demo password is `1234`.
 
 1. Sign in as `customer`. Choose Tawa House, add dishes, change quantities and select **Place order**. Tap **Payment done**. This records a simulated receipt. No money moves and no payment script is needed.
 2. Sign in as `restaurant`. Open the new ticket in **Kitchen orders** and **Accept order**. Choose the matching kitchen for other menus.
-3. Sign in as `rider`, select **Go online** and keep the window visible. In the kitchen select **Mark ready**. The rider can now **Accept offer**, **Confirm pickup** and **Mark delivered**. The customer can track progress or reopen the receipt under **My orders**.
+3. Sign in as `rider`, select **Go online** and keep the window visible. In the kitchen select **Mark ready**. The rider can now **Accept offer**, **Confirm pickup** and **Mark delivered**. If the private confirmation feature is enabled, the customer selects **Show delivery code** after pickup and shares the code with the assigned rider, who enters it before marking delivered. The customer can track progress or reopen the receipt under **My orders**.
 
 | Kitchen | Username |
 | --- | --- |
