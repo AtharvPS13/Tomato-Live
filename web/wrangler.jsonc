@@ -2,5 +2,6 @@
   "name":"tomato-live-web",
   "compatibility_date":"2026-12-17",
   "workers_dev":true,
+  "build":{"command":"node check-release.ts"},
   "assets":{"directory":"./dist", "not_found_handling":"single-page-application"}
 }

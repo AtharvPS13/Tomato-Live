@@ -69,9 +69,11 @@ test('sample is local, labels remain readable, signal loss hides the scooter', a
   expect(errors).toHaveLength(0)
 })
 test('keyboard sign in, rejected credentials, no persisted password', async ({ page }) => {
-  await page.route('**/api/auth/login', (r) =>
-    r.fulfill({ status: 401, json: { error: { message: 'no' } } }),
-  )
+  let loginUrl = ''
+  await page.route('**/api/auth/login', (r) => {
+    loginUrl = r.request().url()
+    return r.fulfill({ status: 401, json: { error: { message: 'no' } } })
+  })
   await page.goto('/#sign-in')
   await page.reload()
   await page.getByLabel('Username').focus()
@@ -80,6 +82,7 @@ test('keyboard sign in, rejected credentials, no persisted password', async ({ p
   await page.keyboard.type('failed')
   await page.keyboard.press('Enter')
   await expect(page.getByRole('alert')).toContainText('Check your username')
+  expect(loginUrl).toBe(api + '/api/auth/login')
   await expect(page.locator('input[type=password]')).toHaveValue('')
   await expect(page.getByLabel('Username')).toHaveValue('demo')
   expect(
