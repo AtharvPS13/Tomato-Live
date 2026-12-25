@@ -1,6 +1,7 @@
 import type { components } from './schema'
 export type Schema = components['schemas']
-export type Order = Schema['Order']
+export type Order = Schema['Order'] &
+  Partial<Pick<Schema['Ticket'], 'basket' | 'demo' | 'placed_at'>>
 export type Actor = Schema['Actor']
 export type Point = Schema['Point']
 export const origin = import.meta.env.VITE_API_BASE_URL ?? 'http://localhost:8080'
@@ -80,6 +81,9 @@ async function send<T>(
   signal.throwIfAborted()
   return data
 }
+export function demoProfiles(signal: AbortSignal) {
+  return send<Record<string, string>>('auth/demo', '', signal)
+}
 export async function login(credentials: Schema['Credentials'], signal: AbortSignal) {
   const result = await send<Schema['AccessToken']>('auth/login', '', signal, credentials)
   const token = result.access_token
@@ -124,7 +128,23 @@ export class Client {
   read(id: string, signal?: AbortSignal) {
     return this.call<Order>('orders/' + id, undefined, signal)
   }
-  create(data: Schema['CreateOrder'], key: string) {
+  restaurants(signal: AbortSignal) {
+    return this.call<Schema['Restaurant'][]>('restaurants', undefined, signal)
+  }
+  orders(before: string | undefined, active: boolean, signal: AbortSignal) {
+    const params = new URLSearchParams()
+    if (before) params.set('before', before)
+    if (active) params.set('active', 'true')
+    return this.call<Schema['OrderPage']>(
+      'orders' + (params.size ? '?' + params : ''),
+      undefined,
+      signal,
+    )
+  }
+  payDemo(id: string) {
+    return this.call<Order>('orders/' + id + '/demo-payment', {})
+  }
+  create(data: Schema['CreateOrder'] | Schema['MenuOrder'], key: string) {
     return this.call<Order>('orders', data, undefined, key)
   }
   move(id: string, status: Schema['StatusChange']['status'], reason?: string) {
@@ -135,6 +155,9 @@ export class Client {
   }
   private get rider() {
     return 'riders/' + this.actor.id
+  }
+  assignments(signal: AbortSignal) {
+    return this.call<Schema['Assignment'][]>(this.rider + '/assignments', undefined, signal)
   }
   offers(signal: AbortSignal) {
     return this.call<Schema['Pending']>(this.rider + '/offers', undefined, signal)

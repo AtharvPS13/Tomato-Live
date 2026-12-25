@@ -135,15 +135,15 @@ due_signals AS MATERIALIZED (
     DELETE FROM dispatch_wakeups w USING due_signals d
     WHERE w.rider_id=d.rider_id RETURNING w.rider_id
 ), available AS (
-    SELECT w.rider_id,a.is_eval,count(*) AS free
+    SELECT w.rider_id,a.is_eval,a.is_demo,count(*) AS free
     FROM signals w JOIN rider_slots s USING (rider_id)
     JOIN actors a ON a.id=w.rider_id
     WHERE a.enabled AND NOT EXISTS (
         SELECT 1 FROM offers f WHERE f.rider_id=w.rider_id AND f.slot_no=s.slot_no
             AND f.state IN ('PENDING','ASSIGNED')
-    ) GROUP BY w.rider_id,a.is_eval
+    ) GROUP BY w.rider_id,a.is_eval,a.is_demo
 ), supply AS (
-    SELECT r.rider_id,r.is_eval,l.position,r.free
+    SELECT r.rider_id,r.is_eval,r.is_demo,l.position,r.free
     FROM available r JOIN rider_locations l USING (rider_id)
     WHERE l.received_at>statement_timestamp()-interval '60 seconds'
 )
@@ -159,7 +159,7 @@ ORDINARY_WAKE = text(
     WHERE j.kind='match' AND j.wait_reason='NO_SUPPLY' AND j.failed_at IS NULL
         AND j.run_at>statement_timestamp() AND o.status='READY'
         AND EXISTS (
-            SELECT 1 FROM supply s WHERE s.is_eval=a.is_eval
+            SELECT 1 FROM supply s WHERE s.is_eval=a.is_eval AND s.is_demo=a.is_demo
                 AND ST_DWithin(o.pickup,s.position,:radius,false)
         )
     ORDER BY o.ready_at,j.id
@@ -182,14 +182,14 @@ SURGE_WAKE = text(
         WHERE status='READY' AND EXISTS (SELECT FROM supply)
         ORDER BY ready_at, id LIMIT 64
     ), sampled AS MATERIALIZED (
-        SELECT DISTINCT ON (j.id) j.id, j.ready_at, j.pickup, s.is_eval
+        SELECT DISTINCT ON (j.id) j.id, j.ready_at, j.pickup, s.is_eval, s.is_demo
         FROM supply s CROSS JOIN LATERAL (
             WITH nearby AS MATERIALIZED (
                 SELECT q.id, o.ready_at, o.pickup
                 FROM oldest o JOIN dispatch_jobs q ON q.order_id=o.id
                 JOIN actors a ON a.id=o.restaurant_id
                 WHERE q.kind='match' AND q.wait_reason='NO_SUPPLY' AND q.failed_at IS NULL
-                  AND q.run_at>statement_timestamp() AND a.is_eval=s.is_eval
+                  AND q.run_at>statement_timestamp() AND a.is_eval=s.is_eval AND a.is_demo=s.is_demo
                   AND ST_DWithin(o.pickup,s.position,:radius,false)
                 ORDER BY o.ready_at, q.id LIMIT 8 FOR UPDATE OF q SKIP LOCKED
             ), more AS MATERIALIZED (
@@ -200,7 +200,8 @@ SURGE_WAKE = text(
                 JOIN actors a ON a.id=o.restaurant_id
                 WHERE q.kind='match' AND q.wait_reason='NO_SUPPLY' AND q.failed_at IS NULL
                   AND q.run_at>statement_timestamp() AND o.status='READY'
-                  AND a.is_eval=s.is_eval AND ST_DWithin(o.pickup,s.position,:radius,false)
+                  AND a.is_eval=s.is_eval AND a.is_demo=s.is_demo
+                  AND ST_DWithin(o.pickup,s.position,:radius,false)
                   AND NOT EXISTS (SELECT FROM nearby n WHERE n.id=q.id)
                 ORDER BY o.ready_at, q.id LIMIT (SELECT 8-count(*) FROM nearby)
                 FOR UPDATE OF q SKIP LOCKED
@@ -208,7 +209,9 @@ SURGE_WAKE = text(
             SELECT * FROM nearby UNION ALL SELECT * FROM more
         ) j
     ), demand AS (
-        SELECT j.*, count(*) OVER (PARTITION BY j.is_eval, ST_AsEWKB(j.pickup::geometry)) AS waiting
+        SELECT j.*, count(*) OVER (
+            PARTITION BY j.is_eval, j.is_demo, ST_AsEWKB(j.pickup::geometry)
+        ) AS waiting
         FROM sampled j
     ), edges AS MATERIALIZED (
         -- Compute alternatives across all waking riders, including those
@@ -218,7 +221,7 @@ SURGE_WAKE = text(
             count(*) OVER (PARTITION BY j.id) AS alternatives,
             j.waiting::float8 / sum(s.free) OVER (PARTITION BY j.id) AS pressure,
             count(*) OVER (PARTITION BY s.rider_id) AS reachable
-        FROM demand j JOIN supply s ON s.is_eval=j.is_eval
+        FROM demand j JOIN supply s ON s.is_eval=j.is_eval AND s.is_demo=j.is_demo
             AND ST_DWithin(j.pickup,s.position,:radius,false)
     ), allocation(jobs, riders) AS (
         SELECT ARRAY[]::bigint[], ARRAY[]::uuid[]

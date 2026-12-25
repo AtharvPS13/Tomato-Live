@@ -24,7 +24,7 @@ export function useSimulator(client: Client) {
     function stop() {
       scope.abort()
       start(false)
-      show('Sharing paused. Start simulated GPS again when you’re ready.')
+      show('Sharing paused. Go online again when you’re ready.')
     }
     const hide = () => {
       if (document.hidden) stop()

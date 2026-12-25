@@ -4,15 +4,17 @@ import asyncio
 import hashlib
 import random
 from collections.abc import Awaitable, Callable
+from datetime import datetime
 from typing import Annotated, Final, Literal, Self
 from uuid import UUID, uuid4
 
 import psycopg
-from fastapi import APIRouter, Header, HTTPException, Request
+from fastapi import APIRouter, Header, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy import text
 
 from tomato.auth import Commands, CurrentActor, Database, Role, TokenClaims, unauthorized
+from tomato.catalog import MENUS, Basket, MenuOrder, quote
 from tomato.errors import ErrorResponse
 from tomato.evaluation import Point
 
@@ -38,6 +40,18 @@ class Order(BaseModel):
     total: int
     payment_status: Literal["PENDING", "PAID"]
     version: int
+
+
+class Ticket(Order):
+    placed_at: datetime
+    basket: Basket | None
+    demo: bool
+
+
+class OrderPage(BaseModel):
+    orders: list[Ticket]
+    next_before: UUID | None
+    restaurant: str | None
 
 
 class StatusChange(BaseModel):
@@ -68,22 +82,24 @@ async def retry_aborted[T](operation: Callable[[], Awaitable[T]]) -> T:
 # use the stored response even if the restaurant is no longer available.
 PLACE: Final = """
     WITH account AS (
-        SELECT id, role FROM actors
+        SELECT id, role, is_demo FROM actors
         WHERE id=%(customer)s AND role=%(role)s AND enabled
             AND (NOT is_eval OR %(enable_eval)s)
     ), shop AS (
-        SELECT id, origin FROM actors
+        SELECT id, origin, is_demo FROM actors
         WHERE id=%(restaurant)s AND role='restaurant' AND enabled
             AND origin IS NOT NULL AND (NOT is_eval OR %(enable_eval)s)
+            AND menu_key IS NOT DISTINCT FROM CAST(%(menu)s AS text)
     ), claimed AS (
         INSERT INTO order_requests (customer_id, request_key, digest, order_id, response)
         SELECT account.id, %(key)s, %(digest)s, %(id)s, CAST(%(response)s AS jsonb)
-        FROM account CROSS JOIN shop WHERE account.role='customer'
+        FROM account JOIN shop USING (is_demo) WHERE account.role='customer'
         ON CONFLICT (customer_id, request_key) DO NOTHING RETURNING order_id, customer_id
     ), placed AS (
-        INSERT INTO orders (id, customer_id, restaurant_id, pickup, dropoff, total)
+        INSERT INTO orders (id, customer_id, restaurant_id, pickup, dropoff, total, basket)
         SELECT claimed.order_id, claimed.customer_id, shop.id, shop.origin,
-               ST_SetSRID(ST_MakePoint(%(lng)s, %(lat)s), 4326)::geography, %(total)s
+               ST_SetSRID(ST_MakePoint(%(lng)s, %(lat)s), 4326)::geography, %(total)s,
+               CAST(%(basket)s AS jsonb)
         FROM shop CROSS JOIN claimed
         RETURNING id, version, customer_id
     ), logged AS (
@@ -96,7 +112,7 @@ PLACE: Final = """
 
 @router.post("", status_code=201)
 async def create_order(
-    data: CreateOrder,
+    data: CreateOrder | MenuOrder,
     actor: TokenClaims,
     db: Commands,
     request: Request,
@@ -107,9 +123,14 @@ async def create_order(
         raise HTTPException(422, "Supply one Idempotency-Key")
     key = {"customer": actor.id, "key": idempotency_key}
     digest = hashlib.sha256(data.model_dump_json().encode()).digest()
-    order = Order(
-        id=uuid4(), total=data.total, status="PLACED", payment_status="PENDING", version=1
-    )
+    basket = None
+    menu = None
+    if isinstance(data, MenuOrder):
+        menu = data.menu_key
+        basket, total = quote(data)
+    else:
+        total = data.total
+    order = Order(id=uuid4(), total=total, status="PLACED", payment_status="PENDING", version=1)
 
     async def place() -> Order:
         (row,) = await db.query(
@@ -121,7 +142,9 @@ async def create_order(
                 "digest": digest,
                 "response": order.model_dump_json(),
                 "restaurant": data.restaurant_id,
-                "total": data.total,
+                "total": total,
+                "menu": menu,
+                "basket": basket.model_dump_json() if basket else None,
                 "lat": data.delivery.lat,
                 "lng": data.delivery.lng,
                 "enable_eval": request.app.state.enable_eval,
@@ -150,15 +173,71 @@ async def create_order(
     return await retry_aborted(place)
 
 
+@router.get("")
+async def list_orders(
+    actor: CurrentActor,
+    db: Database,
+    response: Response,
+    before: UUID | None = None,
+    active: bool = False,
+) -> OrderPage:
+    """Newest first for the authenticated kitchen or customer. Cursor is scoped to its owner."""
+    response.headers["Cache-Control"] = "private, no-store"
+    actor.require_role(Role.CUSTOMER, Role.RESTAURANT)
+    column = "restaurant_id" if actor.role == Role.RESTAURANT else "customer_id"
+    filters = [f"o.{column}=:actor"]
+    if active:
+        filters.append("o.status NOT IN ('CANCELLED','DELIVERED')")
+    if before:
+        filters.append(
+            f"(o.placed_at,o.id) < (SELECT placed_at,id FROM orders "
+            f"WHERE id=:before AND {column}=:actor)"
+        )
+    # The lateral join returns the kitchen name even when it has no tickets.
+    async with db.connect() as conn:
+        rows = (
+            (
+                await conn.execute(
+                    text(f"""
+                SELECT a.menu_key, a.is_demo AS demo, page.* FROM actors a
+                LEFT JOIN LATERAL (
+                    SELECT o.id, o.placed_at, o.status, o.payment_status, o.version,
+                           o.total, o.basket FROM orders o
+                    WHERE {" AND ".join(filters)}
+                    ORDER BY o.placed_at DESC, o.id DESC LIMIT 21
+                ) page ON true WHERE a.id=:actor AND a.enabled
+                ORDER BY page.placed_at DESC, page.id DESC
+            """),
+                    {"actor": actor.id, "before": before},
+                )
+            )
+            .mappings()
+            .all()
+        )
+    if not rows:
+        raise unauthorized()
+    menu = MENUS.get(rows[0]["menu_key"])
+    tickets = [Ticket.model_validate(r) for r in rows[:20] if r["id"]]
+    return OrderPage(
+        orders=tickets,
+        next_before=tickets[-1].id if len(rows) > 20 else None,
+        restaurant=menu.name if menu else None,
+    )
+
+
 @router.get("/{order_id}")
-async def read_order(order_id: UUID, actor: CurrentActor, db: Database) -> Order:
+async def read_order(
+    order_id: UUID, actor: CurrentActor, db: Database, response: Response
+) -> Ticket:
     """Read as the customer, owning restaurant, assigned rider or admin."""
+    response.headers["Cache-Control"] = "private, no-store"
     async with db.connect() as conn:
         result = await conn.execute(
             text("""
-                SELECT id, status, total, payment_status, version,
-                       customer_id, restaurant_id, rider_id
-                FROM order_tracking WHERE id = :id
+                SELECT o.id, o.status, o.total, o.payment_status, o.version, o.placed_at,
+                       o.basket, r.is_demo AS demo, o.customer_id, o.restaurant_id, t.rider_id
+                FROM orders o JOIN order_tracking t ON t.id=o.id
+                JOIN actors r ON r.id=o.restaurant_id WHERE o.id = :id
             """),
             {"id": order_id},
         )
@@ -173,7 +252,7 @@ async def read_order(order_id: UUID, actor: CurrentActor, db: Database) -> Order
         row["rider_id"],
     ):
         raise HTTPException(403, "Access denied")
-    return Order.model_validate(row)
+    return Ticket.model_validate(row)
 
 
 TRANSITION: Final = """

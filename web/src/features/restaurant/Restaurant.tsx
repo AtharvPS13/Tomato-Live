@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { Check, ChefHat, CookingPot, HandPlatter, RefreshCw, ArrowLeft } from 'lucide-react'
-import { Busy, Cancel, Lookup, Notice, Receipt, stage } from '../../shared/ui'
+import { Busy, Cancel, Notice, Receipt, stage } from '../../shared/ui'
 import { denied, failure, RequestError, type Client, type Order } from '../../api/client'
+import Orders from '../../shared/Orders'
 const notes = {
   PLACED: 'Check the payment and accept when the kitchen can start.',
   ACCEPTED: 'Mark the order ready once it is packed for pickup.',
@@ -82,7 +83,7 @@ function Kitchen({
     start(target)
     show('')
     try {
-      set(await client.move(order.id, target, reason))
+      set({ ...order, ...(await client.move(order.id, target, reason)) })
     } catch (e) {
       if (denied(e)) {
         close(failure(e))
@@ -113,7 +114,7 @@ function Kitchen({
     <main id="main">
       <button className="plain back" disabled={!!busy} onClick={() => close()}>
         <ArrowLeft />
-        Another ticket
+        Kitchen orders
       </button>
       <div className="layout selected">
         <article className="paper ticket kitchen">
@@ -132,9 +133,7 @@ function Kitchen({
               </div>
               <div>
                 <h1 aria-live="polite">{unpaid ? 'Waiting for payment' : stage[order.status]}</h1>
-                <p>
-                  {unpaid ? 'You can accept once the signed payment arrives.' : notes[order.status]}
-                </p>
+                <p>{unpaid ? 'You can accept once payment is confirmed.' : notes[order.status]}</p>
               </div>
             </div>
             <Notice message={error} />
@@ -212,22 +211,13 @@ export default function Restaurant({ client }: { client: Client }) {
   return order ? (
     <Kitchen client={client} initial={order} close={close} />
   ) : (
-    <main id="main" className="narrow stack paper">
-      <div className="emblem">
-        <ChefHat />
-      </div>
-      <div>
-        <h1>Kitchen ticket</h1>
-        <p>Check payment and prepare one order at a time.</p>
-      </div>
-      <Notice message={error} />
-      <Lookup
-        label="Open a ticket"
-        onOpen={async (id) => {
-          show('')
-          set(await client.read(id))
-        }}
-      />
-    </main>
+    <Orders
+      client={client}
+      message={error}
+      open={(o) => {
+        show('')
+        set(o)
+      }}
+    />
   )
 }

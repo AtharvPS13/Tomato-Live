@@ -115,12 +115,25 @@ export function Receipt({ order, sample = false }: { order: Order; sample?: bool
         </h2>
         <CopyRef id={order.id} sample={sample} />
       </div>
+      {order.basket && (
+        <section className="bill">
+          <h3>{order.basket.restaurant}</h3>
+          {order.basket.items.map((item) => (
+            <div key={item.id} className="row">
+              <span>
+                {item.quantity} × {item.name}
+              </span>
+              <span>{money(item.quantity * item.price)}</span>
+            </div>
+          ))}
+        </section>
+      )}
       <div className="row price">
         <span>Order total</span>
         <strong>{money(order.total)}</strong>
       </div>
       <div className="row">
-        <span>Payment</span>
+        <span>{order.demo ? 'Demo payment' : 'Payment'}</span>
         {order.payment_status === 'PAID' ? (
           <strong className="good">
             <Check />

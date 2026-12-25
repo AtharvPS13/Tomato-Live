@@ -144,9 +144,14 @@ creates the restricted login before applying migrations in one transaction.
 The allowlist in deploy/migrate.py must include every application relation
 and function when adding future migrations. It rejects shared schemas.
 The runtime search path is specific to the database.
-Apply revision `0013` before starting the new API or worker. Readiness checks
-for both new functions. They run with caller privileges and have no PUBLIC
-execute grant. Rerun with a new backup name to verify no pending
+Apply revision `0014` before starting the new API or worker. Readiness checks
+the storefront columns and previous runtime functions. Keep the default
+`ENABLE_DEMO_STORE=false` on regular services. On a dedicated synthetic demo,
+opt in with `ENABLE_DEMO_STORE=true` in the Render API environment. Keep
+`ENABLE_EVAL=false`. Startup creates missing demo accounts and their rider slots.
+Treat the demo as public and shared. Follow the [demo guide](../web/README.md#try-the-complete-ordering-demo).
+Disable the flag and restart before a binary rollback. Keep revision 0014 in place
+to preserve receipts and rider isolation. Rerun with a new backup name to verify no pending
 revision. Existing role passwords are never rotated by this command.
 Verify login as tomato, `SHOW search_path`, `SELECT postgis_version()`, denial
 of public schema usage to web roles, grants, reservation, LISTEN from another

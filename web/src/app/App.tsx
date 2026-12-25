@@ -11,7 +11,7 @@ import {
   LockKeyhole,
   WifiOff,
 } from 'lucide-react'
-import { Client, origin, login, failure, RequestError } from '../api/client'
+import { Client, origin, login, failure, RequestError, demoProfiles } from '../api/client'
 import { Sample } from '../sample/Sample'
 import { Busy, Notice, useWait } from '../shared/ui'
 const Live = lazy(() => import('./Live'))
@@ -22,6 +22,8 @@ function SignIn({
   enter: (client: Client, duration: number) => void
   expired: boolean
 }) {
+  const [profiles, setProfiles] = useState<Record<string, string>>({})
+  const [username, setUsername] = useState('')
   const [busy, start] = useState(false),
     [shown, reveal] = useState(false),
     [error, show] = useState(''),
@@ -29,7 +31,12 @@ function SignIn({
   const { wait, record, cooledDown } = useWait()
   const submitting = useRef(false)
   const [scope] = useState(() => new AbortController())
-  useEffect(() => () => scope.abort(), [scope])
+  useEffect(() => {
+    demoProfiles(scope.signal)
+      .then(setProfiles)
+      .catch(() => {})
+    return () => scope.abort()
+  }, [scope])
   return (
     <main className="narrow" id="main">
       <a className="plain back" href="#sample">
@@ -42,14 +49,17 @@ function SignIn({
           e.preventDefault()
           if (submitting.current || wait) return
           submitting.current = true
-          const username = String(new FormData(e.currentTarget).get('username')).trim()
+
           const sentAt = Date.now()
           set('')
           start(true)
           show('')
           reveal(false)
           try {
-            const { actor, token, duration } = await login({ username, password }, scope.signal)
+            const { actor, token, duration } = await login(
+              { username: username.trim(), password },
+              scope.signal,
+            )
             if (!scope.signal.aborted)
               enter(
                 new Client(actor, token, () => window.dispatchEvent(new Event('session-expired'))),
@@ -78,10 +88,33 @@ function SignIn({
               : 'Use your Tomato Live test account.'}
           </p>
         </div>
+        {Object.keys(profiles).length > 0 && (
+          <label>
+            Demo account
+            <select
+              value={Object.hasOwn(profiles, username) ? username : ''}
+              disabled={busy}
+              onChange={(e) => {
+                setUsername(e.target.value)
+                set('')
+                show('')
+              }}
+            >
+              <option value="">Choose a customer, kitchen or rider</option>
+              {Object.entries(profiles).map(([alias, label]) => (
+                <option key={alias} value={alias}>
+                  {label} · {alias}
+                </option>
+              ))}
+            </select>
+          </label>
+        )}
         <label>
           Username
           <input
             name="username"
+            value={username}
+            onChange={(e) => setUsername(e.target.value)}
             autoComplete="username"
             required
             maxLength={64}

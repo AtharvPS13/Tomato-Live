@@ -20,37 +20,46 @@ import {
   type Point,
   type Schema,
 } from '../../api/client'
-import { Busy, CopyRef, Lookup, Notice, clock, ref } from '../../shared/ui'
+import { Busy, CopyRef, Notice, clock, ref } from '../../shared/ui'
 import { Inbox } from './Inbox'
 import { useSimulator } from './useSimulator'
-function GPS({ client }: { client: Client }) {
-  const gps = useSimulator(client)
+function GPS({ gps }: { gps: ReturnType<typeof useSimulator> }) {
   const stale = gps.age !== null && gps.age >= 60
   return (
     <section className="paper stack gps">
       <h2>
         <Radio />
-        Simulated GPS
+        {gps.sharing ? 'Online' : 'Offline'}
       </h2>
-      <div>
-        <strong className={gps.sharing && !gps.confirming && !stale ? 'good' : ''} role="status">
-          {gps.confirming && gps.sharing
+      <p>Go online to receive nearby offers. Keep this tab visible. Only simulated GPS is used.</p>
+      <button
+        className={gps.sharing ? 'secondary' : 'primary'}
+        disabled={!navigator.onLine && !gps.sharing}
+        onClick={() => gps.start(!gps.sharing)}
+      >
+        <Navigation />
+        {gps.sharing ? 'Go offline' : 'Go online'}
+      </button>
+      {gps.sharing && (
+        <small role="status">
+          {gps.confirming
             ? 'Confirming location'
-            : gps.sharing
-              ? 'Sharing simulated fixes'
-              : 'Sharing off'}
-        </strong>
-        <p>
-          {gps.fix
-            ? 'Last trusted fix at ' + clock(gps.fix.received_at) + ' · ' + gps.age + 's ago'
-            : 'No trusted fix yet'}
-        </p>
-      </div>
+            : gps.fix
+              ? 'Last trusted fix at ' + clock(gps.fix.received_at) + ' · ' + gps.age + 's ago'
+              : 'Connecting…'}
+        </small>
+      )}
       <Notice
-        message={gps.error || (stale ? 'Location expired. Share a new fix to receive offers.' : '')}
+        message={
+          gps.error || (gps.sharing && stale ? 'Location expired. Waiting for a fresh update.' : '')
+        }
       />
       {!gps.sharing && (
-        <>
+        <details>
+          <summary>
+            Simulation settings
+            <ChevronDown />
+          </summary>
           <label>
             Exercise path
             <select
@@ -62,31 +71,19 @@ function GPS({ client }: { client: Client }) {
               <option value="move">Move north toward delivery</option>
             </select>
           </label>
-          <small>
-            Starts at 18.52, 73.86. Updates every 5 seconds in this tab. Stop to pause or change
-            path.
-          </small>
-        </>
+        </details>
       )}
-      {gps.sharing && (
-        <small>{gps.moving ? 'Moving north' : 'Holding position'} · every 5 seconds</small>
-      )}
-      <button
-        className={gps.sharing ? 'secondary' : 'primary'}
-        disabled={!navigator.onLine}
-        onClick={() => gps.start(!gps.sharing)}
-      >
-        <Navigation />
-        {gps.sharing ? 'Stop sharing' : 'Start simulated GPS'}
-      </button>
     </section>
   )
 }
-type Job = { id: string; status: 'READY' | 'PICKED_UP' }
+type Job = Schema['Assignment']
 function pin(p: Point) {
   return p.lat.toFixed(5) + ', ' + p.lng.toFixed(5)
 }
 export default function Rider({ client }: { client: Client }) {
+  const gps = useSimulator(client)
+  const [sync, resync] = useState(0)
+  const [syncError, warnSync] = useState('')
   const submitting = useRef(false)
   const [jobs, set] = useState<Job[]>([]),
     [busy, start] = useState(''),
@@ -95,6 +92,47 @@ export default function Rider({ client }: { client: Client }) {
   const [route, plan] = useState<Schema['Route']>(),
     [refresh, again] = useState(0),
     [routeError, warn] = useState('')
+  useEffect(() => {
+    if (busy) return
+    let pending: AbortController | undefined
+    async function load() {
+      if (document.hidden || !navigator.onLine || pending || submitting.current) return
+      const c = new AbortController()
+      pending = c
+      try {
+        const next = await client.assignments(c.signal)
+        if (c.signal.aborted || submitting.current) return
+        set((previous) =>
+          previous.length === next.length &&
+          previous.every(
+            (job, i) =>
+              job.id === next[i].id &&
+              job.status === next[i].status &&
+              job.restaurant === next[i].restaurant,
+          )
+            ? previous
+            : next,
+        )
+        warnSync('')
+      } catch (e) {
+        if (c.signal.aborted) return
+        if (denied(e)) set([])
+        warnSync('Could not refresh assignments. Try again.')
+      } finally {
+        pending = undefined
+      }
+    }
+    void load()
+    const timer = window.setInterval(load, 15000)
+    document.addEventListener('visibilitychange', load)
+    window.addEventListener('online', load)
+    return () => {
+      pending?.abort()
+      clearInterval(timer)
+      document.removeEventListener('visibilitychange', load)
+      window.removeEventListener('online', load)
+    }
+  }, [client, busy, sync])
   useEffect(() => {
     const scope = new AbortController()
     warn('')
@@ -130,7 +168,11 @@ export default function Rider({ client }: { client: Client }) {
     plan(undefined)
     report('')
     show('')
-    set((prev) => [...prev.filter((j) => j.id !== id), { id, status }])
+    set((prev) => [
+      ...prev.filter((j) => j.id !== id),
+      { id, status, restaurant: prev.find((j) => j.id === id)?.restaurant ?? null },
+    ])
+    resync((i) => i + 1)
   }
   function reconcile(order: Order) {
     if (order.status === 'READY' || order.status === 'PICKED_UP') add(order.id, order.status)
@@ -168,38 +210,30 @@ export default function Rider({ client }: { client: Client }) {
       start('')
     }
   }
-  const sorted = route ? route.stops.map((s) => jobs.find((j) => j.id === s.order_id)!) : jobs
-  const nextIndex = route?.pickup ? sorted.findIndex((job) => job.status === 'READY') : 0
+  const currentRoute =
+    route && jobs.length === 2 && route.stops.every((s) => jobs.some((j) => j.id === s.order_id))
+      ? route
+      : undefined
+  const sorted = currentRoute
+    ? currentRoute.stops.map((s) => jobs.find((j) => j.id === s.order_id)!)
+    : jobs
+  const nextIndex = currentRoute?.pickup ? sorted.findIndex((job) => job.status === 'READY') : 0
   return (
     <main id="main" className="rider">
       <h1>Rider workspace</h1>
       <div className="layout">
         <div className="stack tools">
-          <GPS client={client} />
-          <details className="paper">
-            <summary>
-              Reopen an assignment
-              <ChevronDown />
-            </summary>
-            <Lookup
-              label="Find an assigned order"
-              disabled={!!busy}
-              onOpen={async (id) => {
-                const result = await client.read(id).catch((e) => {
-                  if (denied(e)) remove(id)
-                  throw e
-                })
-                if (result.status !== 'READY' && result.status !== 'PICKED_UP') {
-                  remove(id)
-                  throw new RequestError(409, 'This order is no longer assigned.')
-                }
-                reconcile(result)
-              }}
-            />
-          </details>
+          <GPS gps={gps} />
         </div>
         <div className="stack jobs">
-          <Inbox client={client} count={jobs.length} busy={!!busy} add={add} />
+          <Inbox
+            waiting={gps.sharing}
+            stop={gps.start}
+            client={client}
+            count={jobs.length}
+            busy={!!busy}
+            add={add}
+          />
           <Notice message={error} />
           {success && (
             <p className="good toast" role="status">
@@ -210,7 +244,7 @@ export default function Rider({ client }: { client: Client }) {
           <section className={'paper stack assignments' + (jobs.length ? ' active' : '')}>
             <div className="row">
               <h2>
-                {route ? (
+                {currentRoute ? (
                   <>
                     <RouteIcon />
                     Two-stop route
@@ -232,27 +266,35 @@ export default function Rider({ client }: { client: Client }) {
                 </button>
               )}
             </div>
-            {!jobs.length && <p>Accept an offer or reopen an assignment to see your next stop.</p>}
+            <Notice message={syncError} />
+            {syncError && (
+              <button className="secondary" onClick={() => resync((i) => i + 1)}>
+                Retry assignments
+              </button>
+            )}
+            {!jobs.length && <p>Accepted deliveries will appear here automatically.</p>}
             {routeError && <Notice message={routeError} />}
-            {jobs.length === 2 && !route && !routeError && <p>Follow each order independently.</p>}
-            {route && (
+            {jobs.length === 2 && !currentRoute && !routeError && (
+              <p>Follow each order independently.</p>
+            )}
+            {currentRoute && (
               <div className="routeinfo">
-                {route.pickup && (
+                {currentRoute.pickup && (
                   <strong>
                     <MapPin />
                     <span>
-                      Shared pickup <span className="pin">{pin(route.pickup)}</span>
+                      Shared pickup <span className="pin">{pin(currentRoute.pickup)}</span>
                     </span>
                   </strong>
                 )}
                 <p>
-                  {Math.round(route.outbound_metres).toLocaleString('en-IN')} m outbound ·{' '}
-                  {Math.round(route.saved_metres)} m saved
+                  {Math.round(currentRoute.outbound_metres).toLocaleString('en-IN')} m outbound ·{' '}
+                  {Math.round(currentRoute.saved_metres)} m saved
                 </p>
               </div>
             )}
             {sorted.map((job, i) => {
-              const stop = route?.stops[i]
+              const stop = currentRoute?.stops[i]
               const pickup = job.status === 'READY'
               return (
                 <article className="job stack" key={job.id}>
@@ -269,6 +311,7 @@ export default function Rider({ client }: { client: Client }) {
                     </h3>
                     <CopyRef id={job.id} />
                   </div>
+                  {job.restaurant && <strong>{job.restaurant}</strong>}
                   {stop && (
                     <p>
                       <span className="pin">{pin(stop.delivery)}</span> ·{' '}
