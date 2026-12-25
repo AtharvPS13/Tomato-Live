@@ -10,7 +10,7 @@ from uuid import UUID
 from fastapi import APIRouter, Header, HTTPException, Request
 from pydantic import BaseModel, Field, SecretStr, ValidationError
 
-from tomato.auth import Commands
+from tomato.auth import Commands, CurrentActor, Role
 from tomato.commands import CommandPool
 from tomato.errors import ErrorResponse
 from tomato.orders import Amount, Order, retry_aborted
@@ -71,19 +71,13 @@ async def read_verified_body(
     return raw
 
 
-async def apply_payment(db: CommandPool, event: PaymentEvent, digest: bytes) -> Order:
-    # Use the locked row for every decision, including a racing cancellation.
-    # Only the winner of both payment uniqueness checks records a milestone.
-    records = await db.query(
-        """
-        WITH target AS MATERIALIZED (
-            SELECT id, status, total, payment_status
-            FROM orders WHERE id=%(order)s FOR UPDATE
+# Both paths serialize against the same order lock, uniqueness constraints and milestone.
+RECORD = """
         ), receipt AS (
             INSERT INTO payment_events (event_id, order_id, amount, body_digest, outcome)
             SELECT %(event)s, id, total, %(digest)s,
                    CASE WHEN status='CANCELLED' THEN 'RECONCILE' ELSE 'APPLIED' END
-            FROM target WHERE payment_status='PENDING' AND total=%(amount)s
+            FROM target WHERE payment_status='PENDING' AND payable
             ON CONFLICT DO NOTHING RETURNING order_id, outcome
         ), changed AS (
             UPDATE orders SET payment_status='PAID', needs_reconciliation=(outcome='RECONCILE'),
@@ -96,7 +90,17 @@ async def apply_payment(db: CommandPool, event: PaymentEvent, digest: bytes) -> 
         )
         SELECT target.payment_status AS previous, target.total AS expected, changed.*
         FROM target LEFT JOIN changed USING (id)
-        """,
+"""
+
+
+async def apply_payment(db: CommandPool, event: PaymentEvent, digest: bytes) -> Order:
+    records = await db.query(
+        """
+        WITH target AS MATERIALIZED (
+            SELECT id, status, total, payment_status, total=%(amount)s AS payable
+            FROM orders WHERE id=%(order)s FOR UPDATE
+        """
+        + RECORD,
         {
             "event": event.id,
             "order": event.data.order_id,
@@ -114,6 +118,44 @@ async def apply_payment(db: CommandPool, event: PaymentEvent, digest: bytes) -> 
     if row["id"] is None:
         raise HTTPException(409, "Payment event already recorded")
     return Order.model_validate(row)
+
+
+@router.post("/api/orders/{order_id}/demo-payment", responses={403: {"model": ErrorResponse}})
+async def demo_payment(
+    order_id: UUID, actor: CurrentActor, db: Commands, request: Request
+) -> Order:
+    """Confirm a synthetic checkout. Only the demo customer can pay its own open menu order."""
+    if not request.app.state.enable_demo_store:
+        raise HTTPException(404, "Demo payments disabled")
+    actor.require_role(Role.CUSTOMER)
+    event_id = f"demo:{order_id}"
+
+    async def confirm() -> Order:
+        rows = await db.query(
+            """
+            WITH target AS MATERIALIZED (
+                SELECT o.id, o.status, o.total, o.payment_status, o.status='PLACED' AS payable
+                FROM orders o JOIN actors c ON c.id=o.customer_id
+                JOIN actors r ON r.id=o.restaurant_id
+                WHERE o.id=%(order)s AND o.customer_id=%(customer)s AND o.basket IS NOT NULL
+                    AND c.is_demo AND r.is_demo AND c.enabled AND r.enabled
+                FOR UPDATE OF o
+            """
+            + RECORD,
+            {
+                "order": order_id,
+                "customer": actor.id,
+                "event": event_id,
+                "digest": hashlib.sha256(event_id.encode()).digest(),
+            },
+        )
+        if not rows:
+            raise HTTPException(404, "Demo order unavailable")
+        if rows[0]["id"] is None:
+            raise HTTPException(409, "Order no longer awaiting payment")
+        return Order.model_validate(rows[0])
+
+    return await retry_aborted(confirm)
 
 
 @router.post(

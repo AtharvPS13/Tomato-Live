@@ -5,6 +5,11 @@ const id = '11111111-1111-4111-8111-111111111111'
 const shop = '22222222-2222-4222-8222-222222222222'
 const order = { id, status: 'PLACED', payment_status: 'PENDING', total: 12900, version: 1 }
 const button = (page: Page, name: string) => page.getByRole('button', { name, exact: true })
+test.beforeEach(async ({ page }) => {
+  await page.route('**/api/auth/demo', (r) => r.fulfill({ json: {} }))
+})
+const ticket = { ...order, placed_at: '2026-01-02T02:30:00Z', basket: null, demo: false }
+const feed = { orders: [ticket], next_before: null, restaurant: 'Tawa House' }
 async function auth(page: Page, role: string) {
   await page.route('**/api/auth/login', (r) =>
     r.fulfill({ json: { access_token: 'opaque', token_type: 'bearer' } }),
@@ -109,6 +114,7 @@ test('ambiguous checkout keeps one key and one body. A replay is refreshed befor
       json: { ...order, version: 4, status: 'DELIVERED', payment_status: 'PAID' },
     })
   })
+  await page.route('**/api/restaurants', (r) => r.fulfill({ json: [] }))
   await auth(page, 'customer')
   await button(page, 'Create test order').click()
   await page.getByLabel('Restaurant ID').fill(shop)
@@ -138,9 +144,9 @@ test('unpaid kitchen, payment, stale mutation reconciles and cancelling returns 
     row = { ...row, status: 'ACCEPTED' }
     return r.fulfill({ status: 409, json: {} })
   })
+  await page.route('**/api/orders', (r) => r.fulfill({ json: feed }))
   await auth(page, 'restaurant')
-  await page.getByLabel('Order ID', { exact: true }).fill(id)
-  await button(page, 'Open order').click()
+  await page.getByRole('button', { name: /Awaiting payment/ }).click()
   await expect(button(page, 'Accept order')).toBeDisabled()
   await button(page, 'Cancel order').click()
   await expect(button(page, 'Confirm cancellation')).toBeDisabled()
@@ -156,8 +162,13 @@ test('rider 202 hold, stale offer, assignment recovery, route disabled and deliv
 }) => {
   let offers = 0,
     locations = 0,
-    reads = 0,
     plans = 0
+  let assigned = [id, shop]
+  await page.route('**/assignments', (r) =>
+    r.fulfill({
+      json: assigned.map((id) => ({ id, status: 'PICKED_UP', restaurant: 'Tawa House' })),
+    }),
+  )
   await page.route('**/location', async (r) => {
     locations++
     expect(Object.keys(r.request().postDataJSON()).sort()).toEqual(['lat', 'lng'])
@@ -170,33 +181,24 @@ test('rider 202 hold, stale offer, assignment recovery, route disabled and deliv
     r.fulfill({ json: { offers: offers++ ? [] : [{ offer_id: id, order_id: id }] } }),
   )
   await page.route('**/accept', (r) => r.fulfill({ status: 409, json: {} }))
-  await page.route('**/api/orders/*', (r) => {
-    reads++
-    return r.fulfill({
-      json: { ...order, status: 'PICKED_UP', id: r.request().url().split('/').pop() },
-    })
-  })
   await page.route('**/route', (r) => {
     plans++
     return r.fulfill({ status: 404, json: {} })
   })
-  await page.route('**/status', (r) =>
-    r.fulfill({ json: { ...order, status: 'DELIVERED', id: r.request().url().split('/').at(-2) } }),
-  )
+  await page.route('**/status', (r) => {
+    const delivered = r.request().url().split('/').at(-2)
+    assigned = assigned.filter((id) => id !== delivered)
+    return r.fulfill({ json: { ...order, status: 'DELIVERED', id: delivered } })
+  })
   await auth(page, 'rider')
-  await button(page, 'Start simulated GPS').click()
+  await button(page, 'Go online').click()
   await expect(page.getByText(/Last trusted fix/)).toBeVisible()
-  await button(page, 'Look for offers').click()
   await button(page, 'Accept offer').click()
   await expect(page.getByText(/no longer available/)).toBeVisible()
   await expect(page.getByText('Confirming location')).toBeVisible({ timeout: 7500 })
-  await button(page, 'Stop sharing').click()
-  await button(page, 'Stop looking').click()
-  await page.getByText('Reopen an assignment', { exact: true }).click()
-  for (const ref of [id, shop]) {
-    await page.getByLabel('Order ID', { exact: true }).fill(ref)
-    await button(page, 'Open order').click()
-  }
+  await button(page, 'Go offline').click()
+  await expect(page.getByText(/no longer available/)).toHaveCount(0)
+  await expect(page.getByLabel('Order ID', { exact: true })).toHaveCount(0)
   await expect(button(page, 'Mark delivered')).toHaveCount(2)
   await expect.poll(() => plans).toBe(1)
   await expect(page.getByText('Follow each order independently.')).toBeVisible()
@@ -205,10 +207,13 @@ test('rider 202 hold, stale offer, assignment recovery, route disabled and deliv
   await expect(page.getByText('Follow each order independently.')).toBeVisible()
   await button(page, 'Mark delivered').first().click()
   await expect(button(page, 'Mark delivered')).toHaveCount(1)
-  expect(reads).toBe(2)
-  await page.route('**/api/orders/*', (r) => r.fulfill({ status: 403, json: {} }))
-  await page.getByLabel('Order ID', { exact: true }).fill(shop)
-  await button(page, 'Open order').click()
+  await expect(page.getByText(/Delivered #/)).toBeVisible()
+  // Revoke on the second mutation. A background refresh before it must still see the job.
+  await page.route('**/status', (r) => {
+    assigned = []
+    return r.fulfill({ status: 403, json: {} })
+  })
+  await button(page, 'Mark delivered').click()
   await expect(page.getByRole('alert')).toContainText('cannot access')
   await expect(button(page, 'Mark delivered')).toHaveCount(0)
   await button(page, 'Sign out').click()
@@ -218,15 +223,19 @@ test('rider 202 hold, stale offer, assignment recovery, route disabled and deliv
 })
 test('expiry drops private data and offers sign in again', async ({ page }) => {
   await page.route('**/api/orders/*', (r) => r.fulfill({ status: 401, json: {} }))
+  await page.route('**/api/restaurants', (r) => r.fulfill({ json: [] }))
+  await page.route('**/api/orders', (r) => r.fulfill({ json: feed }))
   await auth(page, 'customer')
-  await page.getByLabel('Order ID', { exact: true }).fill(id)
-  await button(page, 'Open order').click()
+  await button(page, 'My orders').click()
+  await page.getByRole('button', { name: /Awaiting payment/ }).click()
   await expect(page.getByText(/Your session expired/)).toBeVisible()
   await expect(page.getByText('Sample replay')).toHaveCount(0)
 })
 test('expired or hidden GPS cannot continue sharing and never asks for device location', async ({
   page,
 }) => {
+  await page.route('**/assignments', (r) => r.fulfill({ json: [] }))
+  await page.route('**/offers', (r) => r.fulfill({ json: { offers: [] } }))
   let writes = 0
   await page.route('**/location', (r) => {
     writes++
@@ -236,7 +245,7 @@ test('expired or hidden GPS cannot continue sharing and never asks for device lo
     })
   })
   await auth(page, 'rider')
-  await button(page, 'Start simulated GPS').click()
+  await button(page, 'Go online').click()
   await expect(page.getByText(/Location expired/)).toBeVisible()
   await page.evaluate(() => {
     Object.defineProperty(document, 'hidden', { value: true, configurable: true })
@@ -244,7 +253,7 @@ test('expired or hidden GPS cannot continue sharing and never asks for device lo
     Object.defineProperty(document, 'hidden', { value: false, configurable: true })
     document.dispatchEvent(new Event('visibilitychange'))
   })
-  await expect(button(page, 'Start simulated GPS')).toBeVisible()
+  await expect(button(page, 'Go online')).toBeVisible()
   await expect(page.getByText(/Sharing paused/)).toBeVisible()
   expect(writes).toBe(1)
 })
@@ -262,4 +271,68 @@ test('slow login stays bounded, password clears on submit and errors are inline'
   await expect(page.locator('input[type=password]')).toHaveValue('')
   await expect(page.getByText('Still connecting…')).toBeVisible()
   await expect(page.getByRole('alert')).toContainText('temporarily unavailable')
+})
+test('menu quantities, checkout retry, demo payment recovery and history without IDs', async ({
+  page,
+}) => {
+  const dishes = [
+    { id: 'paneer', name: 'Paneer roll', price: 12900 },
+    { id: 'naan', name: 'Naan', price: 4900 },
+  ]
+  const restaurant = { id: shop, key: 'tawa', name: 'Tawa House', cuisine: 'Indian', dishes }
+  let row = {
+    ...ticket,
+    total: 30700,
+    demo: true,
+    basket: {
+      restaurant: restaurant.name,
+      items: dishes.map((d, i) => ({ ...d, quantity: 2 - i })),
+    },
+  }
+  let payments = 0
+  const sends: { body: unknown; key: string }[] = []
+  await page.route('**/api/restaurants', (r) => r.fulfill({ json: [restaurant] }))
+  await page.route('**/api/orders', (r) => {
+    if (r.request().method() === 'GET') return r.fulfill({ json: { ...feed, orders: [row] } })
+    sends.push({ body: r.request().postDataJSON(), key: r.request().headers()['idempotency-key'] })
+    return r.fulfill({ status: sends.length === 1 ? 503 : 201, json: row })
+  })
+  await page.route('**/api/orders/' + id, (r) => r.fulfill({ json: row }))
+  await page.route('**/track', (r) => r.fulfill({ status: 503, json: {} }))
+  await page.route('**/demo-payment', (r) => {
+    payments++
+    row = { ...row, payment_status: 'PAID', version: 2 }
+    return r.fulfill({ status: 409, json: {} })
+  })
+  await auth(page, 'customer')
+  await page.getByRole('button', { name: /Tawa House/ }).click()
+  await expect(button(page, 'Place order')).toBeDisabled()
+  await button(page, 'Add Paneer roll').click()
+  await button(page, 'Remove one Paneer roll').click()
+  await expect(button(page, 'Place order')).toBeDisabled()
+  await button(page, 'Add Paneer roll').click()
+  await button(page, 'Add one Paneer roll').click()
+  await button(page, 'Add Naan').click()
+  await expect(page.locator('.cart-total')).toContainText('3 items')
+  await expect(page.locator('.cart-total')).toContainText('₹307.00')
+  await button(page, 'Place order').click()
+  await expect(button(page, 'Add one Paneer roll')).toBeDisabled()
+  await button(page, 'Retry same order').click()
+  await page.getByRole('button', { name: /Payment done/ }).click()
+  await expect(page.getByRole('heading', { name: 'Waiting for restaurant' })).toBeVisible()
+  await expect(page.getByText('2 × Paneer roll')).toBeVisible()
+  expect(sends[0]).toEqual(sends[1])
+  expect(sends[0].body).toEqual({
+    restaurant_id: shop,
+    menu_key: 'tawa',
+    delivery: { lat: 18.538, lng: 73.86 },
+    quoted_total: 30700,
+    items: [
+      { dish_id: 'paneer', quantity: 2 },
+      { dish_id: 'naan', quantity: 1 },
+    ],
+  })
+  await button(page, 'My orders').click()
+  await expect(page.locator('.order-row')).toContainText('Paid')
+  expect(payments).toBe(1)
 })

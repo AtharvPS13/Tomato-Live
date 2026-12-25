@@ -442,3 +442,18 @@ async def test_replay_checks_customer_even_after_restaurant_closes(shop: Shop) -
     assert (await shop.create()).status_code == 401
     assert (await shop.create("new")).status_code == 401
     assert shop.events(original.json()["id"]) == ["PLACED"]
+
+
+async def test_assignments_are_private_and_follow_the_active_reservation(shop: Shop) -> None:
+    path = f"/api/riders/{shop.ids['rider']}/assignments"
+    for who in ("customer", "restaurant", "rider2"):
+        assert (await shop.client.get(path, headers=shop.auth(who))).status_code == 403
+    order = await shop.ready()
+    assert (await shop.client.get(path, headers=shop.auth("rider"))).json() == []
+    shop.offer(order)
+    for status, target in (("READY", "PICKED_UP"), ("PICKED_UP", "DELIVERED")):
+        result = await shop.client.get(path, headers=shop.auth("rider"))
+        assert result.headers["cache-control"] == "private, no-store"
+        assert result.json() == [{"id": order, "status": status, "restaurant": None}]
+        assert (await shop.move(order, "rider", target)).status_code == 200
+    assert (await shop.client.get(path, headers=shop.auth("rider"))).json() == []

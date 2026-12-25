@@ -7,7 +7,7 @@ import time
 from dataclasses import replace
 from uuid import UUID
 
-from httpx import AsyncClient, Limits
+from httpx import AsyncClient, Limits, Response
 from sqlalchemy import text
 
 from tests.fleet import Fleet
@@ -56,6 +56,38 @@ async def simulate(fleet: Fleet, burst: bool, support_burst: bool, mixed: bool) 
         and "/api/riders/{rider_id}/route"
         in (await fleet.client.get("/openapi.json")).json()["paths"]
     )
+
+    async def ping_batch(step: int, sequence: int) -> list[Response]:
+        return list(
+            await asyncio.gather(
+                *(
+                    fleet.ping(
+                        rider,
+                        sequence=sequence,
+                        lat=18.52 + 0.005 * math.sin(i + step / 10),
+                        lng=73.86 + 0.004 * math.cos(i + step / 10),
+                    )
+                    for i, rider in enumerate(fleet.riders)
+                )
+            )
+        )
+
+    # Fixtures start at the pickup pin. Establish the same starting positions as
+    # the timed route, without relying on the next burst to confirm large jumps.
+    initial = await ping_batch(step=0, sequence=0)
+    assert all(
+        response.status_code == 200
+        or (response.status_code == 202 and response.json()["revision"] == 1)
+        for response in initial
+    ), f"Initial GPS fixes returned {[response.status_code for response in initial]}"
+    if any(response.status_code == 202 for response in initial):
+        # Measure the confirmation delay from the last received response. A slow
+        # first batch can finish after the nominal time of the next batch.
+        await asyncio.sleep(2)
+        confirmed = await ping_batch(step=0, sequence=1)
+        failed = [response.status_code for response in confirmed if response.status_code != 200]
+        assert not failed, f"GPS warmup confirmation failed with {failed}"
+
     candidates = 0
     formed: set[tuple[UUID, UUID]] = set()
     savings: list[float] = []
@@ -104,7 +136,16 @@ async def simulate(fleet: Fleet, burst: bool, support_burst: bool, mixed: bool) 
                 headers=fleet.auth(fleet.customer),
                 json={"order_id": str(order), "question": "Where is my order?"},
             )
-            assert response.status_code in (200, 429)
+            if response.status_code not in (200, 429):
+                error = (
+                    response.json().get("error", {}).get("code")
+                    if response.headers.get("Content-Type", "").startswith("application/json")
+                    else None
+                )
+                raise AssertionError(
+                    f"Support burst returned HTTP {response.status_code} "
+                    f"(error={error}, elapsed={time.monotonic() - started:.1f}s)"
+                )
             if response.status_code == 429:
                 assert int(response.headers["Retry-After"]) > 0
                 assert response.json()["error"]["code"] == "TOO_MANY_REQUESTS"
@@ -159,25 +200,8 @@ async def simulate(fleet: Fleet, burst: bool, support_burst: bool, mixed: bool) 
             scheduled = started + sequence * 5
             submitted_at = time.monotonic()
             worst_lag = max(worst_lag, submitted_at - scheduled)
-            results = await asyncio.gather(
-                *(
-                    fleet.ping(
-                        r,
-                        sequence=sequence,
-                        lat=18.52 + 0.005 * math.sin(i + sequence / 10),
-                        lng=73.86 + 0.004 * math.cos(i + sequence / 10),
-                    )
-                    for i, r in enumerate(fleet.riders)
-                )
-            )
-            # All riders start at one pin. Their first move onto the simulated
-            # route may need a second sample before it becomes a trusted fix.
-            failed = [
-                r.status_code
-                for r in results
-                if r.status_code != 200
-                and not (sequence == 0 and r.status_code == 202 and r.json()["revision"] == 1)
-            ]
+            results = await ping_batch(step=sequence, sequence=sequence + 2)
+            failed = [response.status_code for response in results if response.status_code != 200]
             assert not failed, f"GPS batch {sequence} failed with {failed}"
             ended = time.monotonic()
             longest = max(longest, ended - submitted_at)

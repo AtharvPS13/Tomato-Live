@@ -14,7 +14,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: release-rehearsal
+  group: release-rehearsal-${{ inputs.profile }}
   cancel-in-progress: false
 
 jobs:

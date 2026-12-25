@@ -3,7 +3,7 @@
 import asyncio
 from collections.abc import Sequence
 from datetime import datetime
-from typing import Annotated, Any, Final, NamedTuple
+from typing import Annotated, Any, Final, Literal, NamedTuple
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
@@ -11,7 +11,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncConnection
 
-from tomato.auth import Actor, CurrentActor, Role, TokenClaims, unauthorized
+from tomato.auth import Actor, CurrentActor, Database, Role, TokenClaims, unauthorized
 from tomato.commands import CommandPool
 from tomato.errors import ErrorResponse
 from tomato.evaluation import Point
@@ -177,3 +177,27 @@ async def nearest_rider(
     )
     row = result.one_or_none()
     return Candidate(row.rider_id, row.slot_no) if row else None
+
+
+class Assignment(BaseModel):
+    id: UUID
+    status: Literal["READY", "PICKED_UP"]
+    restaurant: str | None
+
+
+@router.get("/assignments")
+async def assignments(rider: OwnRider, db: Database, response: Response) -> list[Assignment]:
+    """Recover the current rider's accepted deliveries, including after a reload."""
+    response.headers["Cache-Control"] = "private, no-store"
+    async with db.connect() as conn:
+        rows = await conn.execute(
+            text("""
+                SELECT o.id, o.status, o.basket->>'restaurant' AS restaurant
+                FROM offers f JOIN orders o ON o.id=f.order_id
+                WHERE f.rider_id=:rider AND f.state='ASSIGNED'
+                    AND o.status IN ('READY','PICKED_UP')
+                ORDER BY f.accepted_at, f.id
+            """),
+            {"rider": rider},
+        )
+        return [Assignment.model_validate(row) for row in rows.mappings()]

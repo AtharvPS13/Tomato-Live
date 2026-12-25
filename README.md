@@ -4,11 +4,16 @@ Food delivery backend with authenticated orders, signed payment confirmations,
 rider dispatch and live delivery tracking.
 
 The [web client](web/README.md) includes a local sample replay, customer
-tracking, kitchen tickets and a rider simulator. It runs separately from the API.
+menus, quantity controls, order history, live tracking, kitchen orders and rider assignments. It runs separately from the API.
 
 For the single-container evaluation release, see the
 [deployment guide](deploy/README.md). It covers the separate TLS database,
 disposable qualification runs, monitoring and rollback.
+
+For a [three-window ordering demo](web/README.md#try-the-complete-ordering-demo),
+enable `ENABLE_DEMO_STORE` on a dedicated test instance after migration `0014`.
+The default is off. Demo customers can confirm their own simulated menu payments
+on screen. Normal accounts continue to require signed payment confirmations.
 
 ## Run locally
 

@@ -43,7 +43,7 @@ export function reducer(state: Ticket, action: Action): Ticket {
         return state
       return {
         ...state,
-        order: action.order,
+        order: { ...state.order, ...action.order },
         snapshot: undefined,
         health: terminal(action.order.status) ? 'closed' : state.health,
       }
@@ -114,7 +114,9 @@ export function present(ticket: Ticket, now: number) {
   const note = {
     PLACED:
       o.payment_status === 'PENDING'
-        ? 'Awaiting signed payment'
+        ? o.demo
+          ? 'Confirm the simulated payment below.'
+          : 'Awaiting signed payment'
         : 'The restaurant will confirm your order.',
     ACCEPTED: 'The kitchen is preparing your order.',
     READY: 'Your order is ready for pickup.',

@@ -13,7 +13,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import RowMapping, text
 from sqlalchemy.exc import SQLAlchemyError
 
-from tomato.auth import CurrentActor, Database, Role, unauthorized
+from tomato.auth import Database, Role, TokenClaims, unauthorized
 from tomato.errors import ErrorResponse
 from tomato.orders import Stage
 from tomato.routes import tracking_eta
@@ -164,16 +164,21 @@ def render(row: RowMapping, tool: str, eta_first: bool) -> Answer:
 
 
 READ_SQL = """
-    SELECT t.status, t.payment_status, t.version, t.placed_at, t.accepted_at, t.ready_at,
-           t.picked_up_at, t.delivered_at, t.cancelled_at, t.initial_eta_at,
-           t.rider_id IS NOT NULL AS assigned, t.stale, {eta},
-           statement_timestamp() AS now, j.wait_reason,
-           (SELECT count(*) FROM offers f WHERE f.order_id=t.id AND f.state='EXPIRED') AS expired
-    FROM order_tracking t JOIN actors a ON a.id=t.customer_id
-    LEFT JOIN dispatch_jobs j ON j.order_id=t.id AND j.kind='match' AND j.failed_at IS NULL
-    {route}
-    WHERE t.id=:order AND t.customer_id=:customer
-      AND a.enabled AND a.role='customer' AND (NOT a.is_eval OR :enable_eval)
+    SELECT snapshot.*
+    FROM actors a
+    LEFT JOIN LATERAL (
+        SELECT t.status, t.payment_status, t.version, t.placed_at, t.accepted_at, t.ready_at,
+               t.picked_up_at, t.delivered_at, t.cancelled_at, t.initial_eta_at,
+               t.rider_id IS NOT NULL AS assigned, t.stale, {eta},
+               statement_timestamp() AS now, j.wait_reason,
+               (SELECT count(*) FROM offers f
+                WHERE f.order_id=t.id AND f.state='EXPIRED') AS expired
+        FROM order_tracking t
+        LEFT JOIN dispatch_jobs j ON j.order_id=t.id AND j.kind='match' AND j.failed_at IS NULL
+        {route}
+        WHERE t.id=:order AND t.customer_id=a.id AND a.role='customer'
+    ) snapshot ON true
+    WHERE a.id=:actor AND a.role=:role AND a.enabled AND (NOT a.is_eval OR :enable_eval)
 """
 READ = text(READ_SQL.format(eta="t.eta_minutes", route=""))
 _route_eta, _route_join = tracking_eta("t", True)
@@ -197,25 +202,25 @@ async def consult(model: Gemini, tool: str, read: Callable[[], Awaitable[RowMapp
 
 @router.post("/ask")
 async def ask(
-    data: Question, actor: CurrentActor, db: Database, request: Request, response: Response
+    data: Question, actor: TokenClaims, db: Database, request: Request, response: Response
 ) -> Answer:
     """Ask “Where is my order?” or “Why is it late?” for your own order.
 
     Questions are case insensitive with optional trailing punctuation. A null
     delay_confirmed means lateness could not be determined. Stale GPS hides ETA.
     """
-    actor.require_role(Role.CUSTOMER)
     response.headers["Cache-Control"] = "private, no-store"
     expires: int = request.state.token_expiry
 
-    async def read() -> RowMapping:
+    async def read(*, initial: bool = False) -> RowMapping:
         if time.time() >= expires:
             raise unauthorized()
         async with db.connect() as conn:
             result = await conn.execute(
                 ROUTE_READ if request.app.state.enable_route_batching else READ,
                 {
-                    "customer": actor.id,
+                    "actor": actor.id,
+                    "role": actor.role.value,
                     "order": data.order_id,
                     "enable_eval": request.app.state.enable_eval,
                 },
@@ -223,11 +228,14 @@ async def ask(
             row = result.mappings().one_or_none()
         if time.time() >= expires:
             raise unauthorized()
-        if row is None:
+        if initial and row is None:
+            raise unauthorized()
+        actor.require_role(Role.CUSTOMER)
+        if row is None or row["status"] is None:
             raise HTTPException(403, "Access denied")
         return row
 
-    row = await read()
+    row = await read(initial=True)
     normalized = " ".join(data.question.casefold().rstrip("?.!").split())
     tool = next((k for k, q in QUESTIONS.items() if q[:-1].casefold() == normalized), None)
     if not tool:

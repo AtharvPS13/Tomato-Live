@@ -11,8 +11,10 @@ from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel, ConfigDict, Field, SecretStr
 from sqlalchemy import create_engine, text
 from sqlalchemy.engine import Connection
+from sqlalchemy.ext.asyncio import AsyncConnection
 
 from tomato.auth import Actor, Database, Role, SigningKey, issue_token, unauthorized
+from tomato.catalog import MENUS
 from tomato.config import Settings
 from tomato.errors import ErrorResponse
 from tomato.evaluation import Point
@@ -22,6 +24,58 @@ router = APIRouter(tags=["Identity"])
 hasher = PasswordHasher(memory_cost=19456, time_cost=2, parallelism=1)
 # Use the same verification work for unknown users and incorrect passwords.
 dummy_hash = hasher.hash("unused")
+
+
+# Explicit names are stable even if the menu order changes.
+DEMO_PROFILES: dict[str, tuple[str, str | None]] = {
+    "customer": ("customer", None),
+    "restaurant": ("restaurant", "tawa"),
+    "restaurant2": ("restaurant", "slice"),
+    "restaurant3": ("restaurant", "idli"),
+    "restaurant4": ("restaurant", "wok"),
+    "restaurant5": ("restaurant", "dum"),
+    "restaurant6": ("restaurant", "scoop"),
+    "rider": ("rider", None),
+}
+
+
+@router.get("/api/auth/demo")
+async def demo_profiles(request: Request, response: Response) -> dict[str, str]:
+    """Only public demo aliases. The regular account directory is always private."""
+    response.headers["Cache-Control"] = "no-store"
+    if not request.app.state.enable_demo_store:
+        return {}
+    return {
+        name: MENUS[key].name if key else role.title()
+        for name, (role, key) in DEMO_PROFILES.items()
+    }
+
+
+async def seed_demo(conn: AsyncConnection) -> None:
+    """Only on explicit opt-in. The login grammar reserves the demo: namespace."""
+    # Never take over, reset or re-enable an account on restart.
+    existing = set(await conn.scalars(text("SELECT username FROM actors WHERE is_demo")))
+    for name, (role, key) in DEMO_PROFILES.items():
+        username = "demo:" + name
+        if username in existing:
+            continue
+        await conn.execute(
+            text("""
+                INSERT INTO actors (username, password_hash, role, is_demo, menu_key,
+                                    rider_capacity, origin)
+                VALUES (:username, :password, :role, true, :key,
+                        CASE WHEN :role='rider' THEN 2 END,
+                        CASE WHEN :role='restaurant'
+                            THEN ST_SetSRID(ST_MakePoint(73.86,18.52),4326)::geography END)
+                ON CONFLICT (username) DO NOTHING
+            """),
+            {
+                "username": username,
+                "password": await run_in_threadpool(hasher.hash, "1234"),
+                "role": role,
+                "key": key,
+            },
+        )
 
 
 class Credentials(BaseModel):
@@ -46,10 +100,18 @@ async def login(
         row = (
             await conn.execute(
                 text("""
-                    SELECT id, role, password_hash FROM actors
-                    WHERE username = :username AND enabled AND NOT is_eval
+                    SELECT id, role, password_hash, is_demo FROM actors
+                    WHERE NOT is_eval AND (
+                        (username=:username AND NOT is_demo)
+                        OR (:demo AND username=:alias AND is_demo)
+                    ) AND enabled
+                    ORDER BY is_demo LIMIT 1
                 """),
-                {"username": data.username},
+                {
+                    "username": data.username,
+                    "alias": "demo:" + data.username,
+                    "demo": request.app.state.enable_demo_store,
+                },
             )
         ).one_or_none()
 
@@ -65,7 +127,9 @@ async def login(
     if row is None:
         raise unauthorized()
     response.headers["Cache-Control"] = "no-store"
-    return AccessToken(access_token=issue_token(Actor(id=row.id, role=row.role), secret))
+    return AccessToken(
+        access_token=issue_token(Actor(id=row.id, role=row.role), secret, demo=row.is_demo)
+    )
 
 
 def provision(
@@ -74,6 +138,7 @@ def provision(
     credentials: Credentials,
     capacity: int = 1,
     pickup: Point | None = None,
+    menu_key: str | None = None,
 ) -> Actor:
     password = credentials.password.get_secret_value()
     if len(password) < 12:
@@ -82,10 +147,12 @@ def provision(
         raise ValueError("Capacity must be between 1 and 20")
     if pickup is not None and role != Role.RESTAURANT:
         raise ValueError("Only restaurants have a pickup location")
+    if menu_key is not None and (menu_key not in MENUS or pickup is None):
+        raise ValueError("Choose a valid restaurant menu and pickup")
     actor_id = conn.scalar(
         text("""
-            INSERT INTO actors (role, username, password_hash, rider_capacity)
-            VALUES (:role, :username, :password_hash, :capacity)
+            INSERT INTO actors (role, username, password_hash, rider_capacity, menu_key)
+            VALUES (:role, :username, :password_hash, :capacity, :menu_key)
             ON CONFLICT (username) DO NOTHING RETURNING id
         """),
         {
@@ -93,6 +160,7 @@ def provision(
             "username": credentials.username,
             "password_hash": hasher.hash(password),
             "capacity": capacity if role == Role.RIDER else None,
+            "menu_key": menu_key,
         },
     )
     if actor_id is None:
@@ -114,13 +182,14 @@ def main() -> None:
     parser.add_argument("username")
     parser.add_argument("--capacity", type=int, default=1, help="Rider capacity")
     parser.add_argument("--pickup", nargs=2, type=float, metavar=("LAT", "LNG"))
+    parser.add_argument("--menu", choices=list(MENUS))
     args = parser.parse_args()
     engine = create_engine(Settings().database_url, hide_parameters=True)
     try:
         pickup = Point(lat=args.pickup[0], lng=args.pickup[1]) if args.pickup else None
         credentials = Credentials(username=args.username, password=SecretStr(getpass()))
         with engine.begin() as conn:
-            actor = provision(conn, args.role, credentials, args.capacity, pickup)
+            actor = provision(conn, args.role, credentials, args.capacity, pickup, args.menu)
     except ValueError as exc:
         parser.error(str(exc))
     finally:

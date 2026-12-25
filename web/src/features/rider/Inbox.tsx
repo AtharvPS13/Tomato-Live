@@ -5,24 +5,33 @@ import { ref, Notice, Busy } from '../../shared/ui'
 
 export function Inbox({
   client,
+  waiting,
+  stop,
   busy,
   add,
   count,
 }: {
   client: Client
+  waiting: boolean
+  stop: (online: boolean) => void
   busy: boolean
   add: (id: string) => void
   count: number
 }) {
-  const [waiting, wait] = useState(false),
-    [offers, set] = useState<Schema['Offer'][]>([]),
+  const [offers, set] = useState<Schema['Offer'][]>([]),
     [error, show] = useState('')
   const [accepting, start] = useState(''),
     [update, bump] = useState(0)
   const [retry, save] = useState<Schema['Offer']>()
   const acceptingRef = useRef(false)
   useEffect(() => {
-    if (!waiting || accepting || busy) return
+    if (!waiting) {
+      set([])
+      save(undefined)
+      show('')
+      return
+    }
+    if (accepting || busy) return
     let empty = 0,
       failures = 0,
       timer: number | undefined,
@@ -44,7 +53,7 @@ export function Inbox({
         if (c.signal.aborted) return
         set([])
         if (e instanceof RequestError && e.status === 403) {
-          wait(false)
+          stop(false)
           show(failure(e))
           return
         }
@@ -80,7 +89,7 @@ export function Inbox({
       window.removeEventListener('online', resume)
       window.removeEventListener('offline', resume)
     }
-  }, [client, waiting, accepting, busy, update, count])
+  }, [client, waiting, accepting, busy, update, count, stop])
   async function accept(offer: Schema['Offer']) {
     if (acceptingRef.current || busy) return
     acceptingRef.current = true
@@ -96,7 +105,7 @@ export function Inbox({
       show(
         rejected
           ? 'This offer is no longer available. Check the refreshed inbox.'
-          : 'Acceptance uncertain. Retry the same offer or reopen the order.',
+          : 'Check assigned deliveries before retrying.',
       )
     } finally {
       set([])
@@ -112,20 +121,6 @@ export function Inbox({
           <Tray />
           Offers
         </h2>
-        {waiting && (
-          <button
-            className="plain"
-            disabled={!!accepting}
-            onClick={() => {
-              set([])
-              wait(false)
-              show('')
-              save(undefined)
-            }}
-          >
-            Stop looking
-          </button>
-        )}
       </div>
       <Notice message={error} />
       {retry && (
@@ -134,18 +129,7 @@ export function Inbox({
         </button>
       )}
       {!waiting ? (
-        <>
-          <p>Share a fresh simulated location to qualify for offers.</p>
-          <button
-            className={count ? 'secondary' : 'primary'}
-            onClick={() => {
-              wait(true)
-              show('')
-            }}
-          >
-            Look for offers
-          </button>
-        </>
+        <p>Go online to see offers here.</p>
       ) : !offers.length ? (
         <p role="status">Looking for offers while this tab is visible.</p>
       ) : (

@@ -15,6 +15,7 @@ from tomato.errors import ErrorResponse
 
 ISSUER = "tomato-live"
 AUDIENCE = "tomato-api"
+DEMO_AUDIENCE = "tomato-demo"
 TOKEN_LIFETIME = timedelta(hours=1)
 bearer = HTTPBearer(
     auto_error=False,
@@ -39,7 +40,7 @@ class Actor(BaseModel):
             raise HTTPException(403, "Access denied")
 
 
-def issue_token(actor: Actor, secret: SecretStr) -> str:
+def issue_token(actor: Actor, secret: SecretStr, *, demo: bool = False) -> str:
     now = datetime.now(UTC)
     return jwt.encode(
         {
@@ -48,7 +49,7 @@ def issue_token(actor: Actor, secret: SecretStr) -> str:
             "iat": now,
             "exp": now + TOKEN_LIFETIME,
             "iss": ISSUER,
-            "aud": AUDIENCE,
+            "aud": DEMO_AUDIENCE if demo else AUDIENCE,
         },
         secret.get_secret_value(),
         algorithm="HS256",
@@ -61,14 +62,14 @@ def unauthorized() -> HTTPException:
     )
 
 
-def decode_token(token: str, secret: SecretStr) -> tuple[Actor, int]:
+def decode_token(token: str, secret: SecretStr, *, allow_demo: bool = False) -> tuple[Actor, int]:
     try:
         claims = jwt.decode(
             token,
             secret.get_secret_value(),
             algorithms=["HS256"],
             issuer=ISSUER,
-            audience=AUDIENCE,
+            audience=[AUDIENCE, DEMO_AUDIENCE] if allow_demo else AUDIENCE,
             options={"require": ["exp", "iat", "sub", "role", "iss", "aud"]},
         )
         actor = Actor.model_validate({"id": claims["sub"], "role": claims["role"]})
@@ -117,7 +118,9 @@ async def token_claims(
 ) -> Actor:
     if credentials is None:
         raise unauthorized()
-    actor, request.state.token_expiry = decode_token(credentials.credentials, secret)
+    actor, request.state.token_expiry = decode_token(
+        credentials.credentials, secret, allow_demo=request.app.state.enable_demo_store
+    )
     return actor
 
 

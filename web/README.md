@@ -14,42 +14,42 @@ Visit [localhost:5173](http://localhost:5173/). The paused sample works without 
 
 The sample replays a sanitized trace from a signed, synthetic order on a disposable local PostGIS stack. `src/sample/trace.json` retains the stage, payment, revision and estimate changes. It uses an inert order reference, invented positions and relative times. The replay skips an uneventful period between seconds 34 and 84. The illustrated neighborhood and sample answers are local. They are never used in an authenticated delivery.
 
-## Exercise a real local order
+## Try the complete ordering demo
 
-Use a disposable stack with the database credentials and JWT key from the [local setup](../README.md#run-locally). Run these commands at the repository root in a **separate terminal**, outside the frontend process. Keep the temporary signing key in the same shell for payment. If the test stack already has a private webhook key, use that same key instead of generating another.
+Use a dedicated test database. Follow the [local setup](../README.md#run-locally).
+Set `ENABLE_DEMO_STORE=true`, `ENABLE_EVAL=false`, `ENABLE_RATE_LIMITS=true`
+and `WEB_ORIGINS=http://localhost:5173` for Compose. Run `docker compose up -d --build`
+from the repo root. Open the sign-in screen in three windows. The account selector
+lists all six kitchens. Each demo password is `1234`.
 
-```sh
-export WEB_ORIGINS=http://localhost:5173
-export WEBHOOK_SECRET="$(openssl rand -hex 32)"
-export ENABLE_EVAL=false ENABLE_ROUTE_BATCHING=true ENABLE_RATE_LIMITS=true
-docker compose up --build -d
-docker compose ps
-docker compose exec api python -m tomato.accounts customer demo-customer
-docker compose exec api python -m tomato.accounts restaurant demo-cafe --pickup 18.52 73.86
-docker compose exec api python -m tomato.accounts rider demo-rider --capacity 2
-```
+1. Sign in as `customer`. Choose Tawa House, add dishes, change quantities and select **Place order**. Tap **Payment done**. This records a simulated receipt. No money moves and no payment script is needed.
+2. Sign in as `restaurant`. Open the new ticket in **Kitchen orders** and **Accept order**. Choose the matching kitchen for other menus.
+3. Sign in as `rider`, select **Go online** and keep the window visible. In the kitchen select **Mark ready**. The rider can now **Accept offer**, **Confirm pickup** and **Mark delivered**. The customer can track progress or reopen the receipt under **My orders**.
 
-Provision each account once. Choose throwaway passwords when prompted. Keep the restaurant UUID. The default API is `http://localhost:8080`. Use the exact browser origin listed above. Loopback aliases and different ports are separate origins. Leave model credentials unset for the built-in support response.
+| Kitchen | Username |
+| --- | --- |
+| Tawa House | restaurant |
+| Slice Society | restaurant2 |
+| Filter & Fold | restaurant3 |
+| Red Wok | restaurant4 |
+| Dum Diaries | restaurant5 |
+| Sugar Lane | restaurant6 |
 
-1. Open three separate browser windows and keep them visible. Sign in as a customer, the restaurant and the rider. Roles come from `/api/auth/me`. Admin accounts have no web tools.
-2. Create a test order with the restaurant UUID and the default ₹129.00 (12900 paise) and pin. Use **Copy order ID**. Open that UUID in the kitchen. The payment gate should prevent acceptance.
-3. From the trusted terminal run the command below with the copied UUID. Requires Python 3.12 and uv. The helper signs the exact test event, sends it once to loopback, and verifies the paid receipt. For a different total supply `--amount` in paise. For local TLS supply an exact loopback `--origin` and a trusted `--ca` file. No financial transaction occurs.
-
-```sh
-uv run --locked python scripts/pay_test_order.py ORDER_UUID
-```
-
-4. **Accept order** in the kitchen. On the rider screen choose **Start simulated GPS** and **Look for offers**. **Mark ready** in the kitchen. Accept the offer and confirm pickup. To show stale GPS, stop sharing for 60 seconds, select the movement path and start sharing again. Mark delivered and check the customer receipt. Stop looking, stop sharing and sign out.
-5. For two stops, provision a second customer and repeat with two orders at (18.538, 73.86) and (18.5416, 73.86). Accept both before pickup. Check both customer windows and complete each pickup and delivery. To check independent orders use (18.502, 73.86) for the second pin, or start the API with batching off.
-6. Test cancellation on another placed order. Try Escape in the confirmation and then submit a reason. The cancelled receipt omits the delivery history.
+All demo sessions for a given role and kitchen share the same data. Use synthetic orders only.
+The flag defaults to false. Enabling it provisions missing demo profiles without changing
+existing accounts. Turning it off and restarting the API rejects demo logins and tokens.
+Normal accounts keep the password policy and signed webhook. To provision a regular
+restaurant with a menu, add `--menu tawa` (or another key from `tomato/catalog.py`) to
+the restaurant provisioning command with `--pickup`. The UUID checkout remains available
+for old test setups without menus.
 
 ## Session and network boundaries
 
 - Only `VITE_API_BASE_URL` is public. Use an exact HTTPS origin without a trailing slash, credentials, path, query or fragment. The only HTTP exception is the local default. No browser secrets, device location, cookies, third-party imagery or persistent order storage are needed.
-- Reloading signs you out. Keep a copy of the order ID for reopening. Checkout locks the body and key after an ambiguous send. Use **Retry same order** within that tab. A deliberate new attempt has a different key.
+- Reloading signs you out. Sign back in to view orders or assignments. Checkout locks the body and key after an ambiguous send. Use **Retry same order** within that tab. A deliberate new attempt has a different key.
 - The customer opens one authenticated streaming fetch. SSE comments are transport activity only. A missing drop reference on a reopened order means text-only tracking. Expired fixes, lost connections and final receipts suppress coordinates and estimates. A terminal event or sign-out ends tracking. A stopped connection has manual reconnect.
-- The kitchen reads one ticket. Pending payment refreshes every five seconds for up to twelve foreground checks. For later changes use refresh or return to the tab.
-- The simulator sends serialized synthetic fixes every five seconds in the foreground. Hiding the tab stops sharing and requires a deliberate restart. Offers refresh only while looking, once per second, slowing after 60 empty responses. Stop looking when full. The identity response omits rider capacity and the offers endpoint omits expiry. The server enforces both. Use **Reopen an assignment** after signing back in. The API has no general order, assignment or kitchen queue endpoint.
+- The newest kitchen page refreshes every ten seconds in the foreground. Open a ticket to act on it. Pending payment refreshes every five seconds for up to twelve foreground checks. For later changes use refresh or return to the tab.
+- The simulator sends serialized synthetic fixes every five seconds in the foreground. Hiding the tab stops sharing and requires a deliberate restart. Offers refresh only while looking, once per second, slowing after 60 empty responses. The identity response omits rider capacity and the offers endpoint omits expiry. The server enforces both. Assigned orders load automatically on sign-in and return to the tab. Going offline stops browser updates. The last location ages out on the server after 60 seconds.
 
 ## Checks and static build
 

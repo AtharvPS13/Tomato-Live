@@ -15,6 +15,7 @@ from starlette.types import ASGIApp
 from tomato import (
     accounts,
     auth,
+    catalog,
     evaluation,
     offers,
     orders,
@@ -68,7 +69,7 @@ def create_app() -> FastAPI:
     engine = create_engine(settings, pool_size=4)
     commands = CommandPool(settings)
     # The two tracking readers must not queue behind order and GPS writes.
-    tracking_db = create_engine(settings, pool_size=2)
+    tracking_db = create_engine(settings, pool_size=2, tracking=True)
     warmup = asyncio.Lock()
     readers_ready = False
     last_state = ""
@@ -94,6 +95,9 @@ def create_app() -> FastAPI:
         if key and key.get_secret_value().strip():
             app.state.support_model = Gemini(key.get_secret_value(), settings.gemini_model)
         try:
+            if settings.enable_demo_store:
+                async with engine.begin() as conn:
+                    await accounts.seed_demo(conn)
             await commands.pool.open()
             async with app.state.tracking.running():
                 yield
@@ -119,6 +123,7 @@ def create_app() -> FastAPI:
     app.state.tracking = TrackingHub(tracking_db, settings)
     app.state.jwt_secret = secret
     app.state.enable_eval = settings.enable_eval
+    app.state.enable_demo_store = settings.enable_demo_store
     app.state.enable_route_batching = settings.enable_route_batching
     app.state.webhook_secret = settings.webhook_secret
     app.state.webhook_tolerance_seconds = settings.webhook_tolerance_seconds
@@ -126,6 +131,7 @@ def create_app() -> FastAPI:
     for router in (
         accounts.router,
         auth.router,
+        catalog.router,
         orders.router,
         payments.router,
         riders.router,
