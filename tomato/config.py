@@ -19,6 +19,7 @@ class Settings(BaseSettings):
     enable_demo_store: bool = False
     enable_idle_wakeups: bool = False
     enable_surge_wakeups: bool = False
+    enable_pickup_eta: bool = False
     enable_rate_limits: bool = False
     enable_route_batching: bool = False
     web_origins: str = ""

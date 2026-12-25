@@ -163,6 +163,14 @@ sequenceDiagram
 
 The complete reservation function is [reserve_dispatch](migrations/versions/0008_reserve.py); the scope-aware nearest-slot function is updated in [0014_storefront.py](migrations/versions/0014_storefront.py).
 
+### Optional pickup-time ranking
+
+Migration `0015` reuses the trusted GPS speed calculation. Two consecutive movements between 3 and 20 km/h over intervals of 2 to 30 seconds establish a slowdown signal. Use the faster sample with a 10 km/h floor. Accepted out-of-range samples reset it; unconfirmed jumps preserve the existing deadline. The signal expires after 30 seconds, before the 60-second offline cutoff.
+
+With `ENABLE_PICKUP_ETA=true`, for distance d in metres the baseline is d × 4.5 / 20 seconds. A qualifying rider receives score max(baseline, d × 4.5 / effective speed − 15). Lower scores win, then shorter distance and rider ID. Untried eligible riders still take priority. Higher speeds never earn a boost. The same transaction-local flag applies to both ranking passes under the existing locks. There are no network calls or extra database round trips.
+
+See [0015_pickup_eta.py](migrations/versions/0015_pickup_eta.py) and [ranking tests](tests/test_pickup_eta.py).
+
 ### Why double assignment is prevented
 
 | Guard | Protection |

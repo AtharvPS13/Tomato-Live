@@ -72,6 +72,7 @@ services:
       ENABLE_EVAL: ${ENABLE_EVAL:-false}
       ENABLE_IDLE_WAKEUPS: ${ENABLE_IDLE_WAKEUPS:-false}
       ENABLE_SURGE_WAKEUPS: ${ENABLE_SURGE_WAKEUPS:-false}
+      ENABLE_PICKUP_ETA: ${ENABLE_PICKUP_ETA:-false}
     command: ["python", "-m", "tomato.worker"]
     healthcheck:
       test: ["CMD", "python", "-m", "tomato.worker", "--check"]
