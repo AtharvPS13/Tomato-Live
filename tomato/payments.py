@@ -40,8 +40,12 @@ def check_timestamp(timestamp: str, tolerance: int) -> None:
 
 
 async def read_verified_body(
-    request: Request, header: str, secret: SecretStr, tolerance: int
-) -> bytearray:
+    request: Request,
+    header: str,
+    secret: SecretStr,
+    tolerance: int,
+    evaluation_key: SecretStr | None,
+) -> tuple[bytearray, bool | None]:
     match = SIGNATURE.fullmatch(header)
     if not match:
         raise HTTPException(401, "Invalid payment signature")
@@ -56,19 +60,30 @@ async def read_verified_body(
     if length > MAX_WEBHOOK_BYTES:
         raise HTTPException(413, "Payment payload too large")
 
-    mac = hmac.new(secret.get_secret_value().encode(), timestamp.encode("ascii") + b".", "sha256")
+    prefix = timestamp.encode("ascii") + b"."
+    mac = hmac.new(secret.get_secret_value().encode(), prefix, "sha256")
+    eval_mac = (
+        hmac.new(evaluation_key.get_secret_value().encode(), prefix, "sha256")
+        if evaluation_key
+        else None
+    )
     raw = bytearray()
     async for chunk in request.stream():
         if len(raw) + len(chunk) > MAX_WEBHOOK_BYTES:
             raise HTTPException(413, "Payment payload too large")
         raw.extend(chunk)
         mac.update(chunk)
+        if eval_mac:
+            eval_mac.update(chunk)
 
     # A slow upload can outlive the timestamp window.
     check_timestamp(timestamp, tolerance)
-    if not hmac.compare_digest(mac.digest(), bytes.fromhex(signature)):
+    supplied = bytes.fromhex(signature)
+    regular = hmac.compare_digest(mac.digest(), supplied)
+    evaluation = hmac.compare_digest(eval_mac.digest(), supplied) if eval_mac else None
+    if not regular and not evaluation:
         raise HTTPException(401, "Invalid payment signature")
-    return raw
+    return raw, evaluation
 
 
 # Both paths serialize against the same order lock, uniqueness constraints and milestone.
@@ -93,16 +108,26 @@ RECORD = """
 """
 
 
-async def apply_payment(db: CommandPool, event: PaymentEvent, digest: bytes) -> Order:
+async def apply_payment(
+    db: CommandPool, event: PaymentEvent, digest: bytes, evaluation: bool | None
+) -> Order:
+    # A space cannot appear in a provider event ID. Isolate replay keys from
+    # both ordinary payments and the reserved demo checkout namespace.
+    event_id = f"eval {event.id}" if evaluation else event.id
     records = await db.query(
         """
         WITH target AS MATERIALIZED (
-            SELECT id, status, total, payment_status, total=%(amount)s AS payable
-            FROM orders WHERE id=%(order)s FOR UPDATE
+            SELECT o.id, o.status, o.total, o.payment_status, o.total=%(amount)s AS payable
+            FROM orders o JOIN actors c ON c.id=o.customer_id
+            JOIN actors r ON r.id=o.restaurant_id
+            WHERE o.id=%(order)s AND (CAST(%(evaluation)s AS boolean) IS NULL
+                OR (c.is_eval=%(evaluation)s AND r.is_eval=%(evaluation)s))
+            FOR UPDATE OF o
         """
         + RECORD,
         {
-            "event": event.id,
+            "event": event_id,
+            "evaluation": evaluation,
             "order": event.data.order_id,
             "amount": event.data.amount,
             "digest": digest,
@@ -191,12 +216,16 @@ async def webhook(
         raise HTTPException(503, "Payment verification is not configured")
     if not x_signature or len(request.headers.getlist("x-signature")) != 1:
         raise HTTPException(401, "Supply one payment signature")
-    raw = await read_verified_body(
-        request, x_signature, secret, request.app.state.webhook_tolerance_seconds
+    raw, evaluation = await read_verified_body(
+        request,
+        x_signature,
+        secret,
+        request.app.state.webhook_tolerance_seconds,
+        request.app.state.eval_webhook_secret,
     )
     try:
         event = PaymentEvent.model_validate_json(raw)
     except ValidationError:
         raise HTTPException(422, "Invalid payment event") from None
     digest = hashlib.sha256(raw).digest()
-    return await retry_aborted(lambda: apply_payment(db, event, digest))
+    return await retry_aborted(lambda: apply_payment(db, event, digest, evaluation))

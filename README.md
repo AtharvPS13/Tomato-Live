@@ -4,7 +4,7 @@
 
 When food is ready, Tomato Live finds an available rider nearby, reserves a delivery slot, and sends an offer. Customers see the rider's progress and updated ETA while the kitchen and rider manage the same order. PostgreSQL enforces the assignment rules even when several workers compete for capacity.
 
-[**Live demo**](https://tomato-live-web.fake34811289.workers.dev/) · [**API reference / Swagger**](https://tomato-live-api-stul.onrender.com/docs) · [**Architecture**](ARCHITECTURE.md) · [**AI usage log**](AI_USAGE.md)
+[**API base URL**](https://tomato-live-api-stul.onrender.com/) · [**Live demo**](https://tomato-live-web.fake34811289.workers.dev/) · [**API reference / Swagger**](https://tomato-live-api-stul.onrender.com/docs) · [**Architecture**](ARCHITECTURE.md) · [**AI usage log**](AI_USAGE.md)
 
 [![Backend CI](https://github.com/AtharvPS13/Tomato-Live/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/AtharvPS13/Tomato-Live/actions/workflows/ci.yml)
 [![Frontend CI](https://github.com/AtharvPS13/Tomato-Live/actions/workflows/frontend.yml/badge.svg?branch=main)](https://github.com/AtharvPS13/Tomato-Live/actions/workflows/frontend.yml)
@@ -89,7 +89,7 @@ All items below have implementations in the repository. Optional features are co
 | M6 · Payments | Signature, timestamp, amount and replay checks | [Payment tests](tests/test_payments.py) |
 | M7 · AI support | Grounded order and delay tools, optional Gemini, local fallbacks | [Support tests](tests/test_support.py) |
 | G1 · Race testing | Concurrent workers, expiry and acceptance races | [Integration CI](.github/workflows/ci.yml) |
-| G2 · Simulator | 100 riders and 300 orders over 120 seconds | [Load driver](tests/dispatch_load.py) |
+| G2 · Simulator | 100 moving riders, 200 orders for G2 and 300 over 120 seconds for the load benchmark | [Load driver](tests/dispatch_load.py) |
 
 ### Bonus features
 
@@ -110,7 +110,7 @@ The default switches are off. Set the relevant values in `.env` and recreate the
 | Private delivery confirmation | `ENABLE_HANDOFF_CODE=true` (API) | [Customer/rider walkthrough](docs/DELIVERY_CONFIRMATION.md), [integration tests](tests/test_handoff.py). Only the customer sees an order-specific code after pickup. |
 | Dispatch health | Admin bearer token | [Operator API](docs/DISPATCH_HEALTH.md), [integration tests](tests/test_operations.py). Scope-isolated counters for online supply, reservations and queue pressure. |
 
-Optional flags default to false in configuration. The hosted demo can enable the two optional features separately; use the original settings for the isolated automated evaluator.
+Optional features default to off. In judging mode the demo keeps its traffic ranking and handoff code while evaluation orders use nearest-rider selection and standard delivery.
 
 ## Run locally
 
@@ -174,7 +174,19 @@ The backend exposes OpenAPI at `/docs`. All protected requests use the appropria
 | `POST /api/support/ask` | Ask about an owned order or a delay |
 | `POST /api/eval/actors` | Create synthetic actors when evaluation mode is enabled |
 
-For automated judging, use an isolated synthetic service with `ENABLE_EVAL=true` in both the API and worker. Set the payment webhook secret to the competition's provided test value in the hosting environment. Keep `ENABLE_FLEET_TRAFFIC=false`, `ENABLE_PICKUP_ETA=false` and `ENABLE_HANDOFF_CODE=false` for the original nearest-rider and delivery-transition evaluation contract.
+Use the **[backend origin](https://tomato-live-api-stul.onrender.com/)** for the API. The web client is a separate demo. On the free host, allow time for startup and check [readiness](https://tomato-live-api-stul.onrender.com/health/ready) before beginning a timed run.
+
+For an isolated synthetic judging deployment, set `ENABLE_EVAL=true` and `ENABLE_JUDGING=true` on both processes. Set `EVAL_WEBHOOK_SECRET` on the API to the supplied test value. Keep `JWT_SECRET` and `WEBHOOK_SECRET` private and distinct. The [release guide](deploy/README.md#judging-release) covers deployment and rollback. Never attach real accounts or payment providers to this public test service.
+
+| Behavior | Evaluator | Interactive demo |
+| --- | --- | --- |
+| Identity | Tokens from the actor endpoint | Shared demo logins |
+| Payment | Signed test webhook for an evaluation order | Customer confirms a demo basket |
+| Matching | Nearest eligible rider with a free slot | Optional traffic-aware ranking |
+| Final status | Assigned rider sends `{"status":"DELIVERED"}` after pickup | Handoff code required when enabled |
+| Support | Authenticated order and delay tools | Same tools for the demo customer's own orders |
+
+See the [joint deployment tests](tests/test_judging.py). The optional Gemini adapter requires a configured key. With no key, the server runs the order tools directly.
 
 ```bash
 curl -X POST http://localhost:8080/api/eval/actors \
@@ -210,6 +222,15 @@ docker compose run --rm --no-deps checks sh -ec '
 | Saturation | 200 occupied slots, 100 waiting orders, then release capacity and drain |
 | Integrity | Zero overlapping live offers, double assignments, excess capacity, late/unpaid accepts |
 | Tracking | 30 monitored deliveries, committed milestones and no unexpected stream resets |
+
+### Submission rehearsal
+
+Choose **Release rehearsal → submission** in [GitHub Actions](https://github.com/AtharvPS13/Tomato-Live/actions/workflows/rehearsal.yml). Each run starts a fresh database with both actor creation and the demo store enabled. The two paced workloads use 100 moving riders, five-second GPS batches, a signed payment per order and one tracking stream per ten orders. Both p95 thresholds must stay below two seconds. The audit checks all reservation intervals and verifies that every order completed.
+
+| Profile | Orders | Scheduled window | SSE observers |
+| --- | ---: | ---: | ---: |
+| G2 | 200 | 80 s | 20 |
+| Load benchmark | 300 | 120 s | 30 |
 
 ### Final load test
 

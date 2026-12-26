@@ -267,7 +267,7 @@ When there is insufficient supply, jobs remain READY and back off across 0.5 to 
 
 - **Surge-aware wakeups.** With `ENABLE_SURGE_WAKEUPS`, scan a bounded sample of reachable waiting jobs. Advance older jobs first, then those with fewer rider alternatives and higher local pressure. Consume at most the observed free-slot allowance. A 50 ms optional query budget allows fallback to ordinary wakeups. No change to final reservation or prices.
 - **Two-order routes.** With `ENABLE_ROUTE_BATCHING`, suggest a compatible route for two accepted orders sharing the same pickup and restaurant before either pickup. Require at least 10% modeled distance savings and at most three extra minutes per customer. Keep each customer's tracking and ETA private. It is a read-only guide over existing assignments.
-- **Rate limits.** With `ENABLE_RATE_LIMITS`, bound login attempts per address and support queries per verified customer. Return 429 and a retry hint. Separate budgets leave GPS, orders, payment and offer acceptance outside these optional limits. In-memory counters reset on restart and need a shared implementation before API replication.
+- **Rate limits.** With `ENABLE_RATE_LIMITS`, bound login attempts per peer (public demo aliases have separate buckets) and support queries per verified customer. Return 429 and a retry hint. Separate budgets leave GPS, orders, payment and offer acceptance outside these optional limits. In-memory counters reset on restart and need a shared implementation before API replication.
 
 ### Private delivery confirmation
 
@@ -314,6 +314,18 @@ At the stated workload, mean order arrival during the paced run is 2.5 orders pe
 - [Reservation audit](tests/reservations.py) checks capacity and historical overlap independently of the final order count.
 - [Load driver](tests/dispatch_load.py) exercises 300 orders, 100 moving riders and 30 SSE observers. Paced and saturation results are separated.
 - [Backend CI](https://github.com/AtharvPS13/Tomato-Live/actions/workflows/ci.yml) and [release rehearsal](.github/workflows/rehearsal.yml) provide repeatable evidence.
+
+### Judging on a shared synthetic host
+
+The API and worker read `ENABLE_EVAL` and `ENABLE_JUDGING`. Only the API receives payment keys. Actors belong to regular, demo or evaluation accounts in PostgreSQL. Client payloads never select the scope. All evaluation batches share a synthetic fleet, so use a fresh database for repeatable load measurements.
+
+1. Order creation joins the customer and kitchen on both scope flags. A cross-scope pair cannot claim an idempotency key.
+2. The webhook checks the signature over the timestamp and raw bytes. The key selects the allowed order scope. The database locks only an order in that scope. Evaluation event IDs have a separate replay namespace.
+3. The worker claims a job with `FOR UPDATE SKIP LOCKED`. For an evaluation kitchen it selects distance ranking within that transaction, including the post-lock recheck. Traffic ranking remains available for demo jobs. Capacity reservations and the 30-second deadline use the same database functions.
+4. An assigned evaluation rider may complete pickup and delivery without the extra code. The backend verifies the assignment and stage and the atomic transition checks them again. Demo orders still use the configured handoff policy.
+5. Surge wakeups change when a waiting job is reconsidered. Batching suggests a route for two accepted orders. Neither feature adds a slot or changes who can accept an offer.
+
+The [submission rehearsal](deploy/qualify.sh) runs the 200-order and 300-order profiles in separate environments. Each uses a fresh evaluator key, a real demo store and 100 synthetic riders. The HTTP receipt clock includes polling. A database query tells the simulator which riders to poll, so this is a controlled HTTP benchmark. The historical traffic run below also exercised the optional handoff and traffic ranking paths.
 
 ### Final load test
 

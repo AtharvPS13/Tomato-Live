@@ -147,8 +147,8 @@ The runtime search path is specific to the database.
 Apply revision `0016` before enabling fleet traffic on the API and worker. Readiness checks
 the storefront columns, pickup speed column and runtime functions. Keep the default
 `ENABLE_DEMO_STORE=false` on regular services. On a dedicated synthetic demo,
-opt in with `ENABLE_DEMO_STORE=true` in the Render API environment. Keep
-`ENABLE_EVAL=false`. Startup creates missing demo accounts and their rider slots.
+opt in with `ENABLE_DEMO_STORE=true` in the Render API environment. For demo-only use keep
+`ENABLE_EVAL=false`. See [judging release](#judging-release) for dual use. Startup creates missing demo accounts and their rider slots.
 Treat the demo as public and shared. Follow the [demo guide](../web/README.md#try-the-complete-ordering-demo).
 Disable the flag and restart before a binary rollback. Keep revision 0016 in place
 to preserve receipts and rider isolation. Rerun with a new backup name to verify no pending
@@ -229,14 +229,15 @@ release rehearsal workflows use disposable databases.
 | --- | --- |
 | POSTGRES_HOST, POSTGRES_DB, POSTGRES_USER, POSTGRES_PASSWORD | Restricted tomato session login, never owner or audit |
 | POSTGRES_PORT, PGSSLMODE, PGSSLROOTCERT | 5432, verify-full, /etc/secrets/database-ca.crt |
-| JWT_SECRET, WEBHOOK_SECRET | Distinct secrets, at least 32 random bytes for JWT, evaluator test value only on isolated judging |
+| JWT_SECRET, WEBHOOK_SECRET | Private distinct secrets, at least 32 random bytes for JWT |
 | WEBHOOK_TOLERANCE_SECONDS | 300 |
 | PORT, LOGIN_PROXY | Render provides the public port. Launcher fixes API trust to 127.0.0.1 |
 | WEB_ORIGINS | Exact stable HTTPS web origin, no path or trailing slash |
 | ENABLE_EVAL | Default false. Set true for isolated synthetic judging on both processes |
+| ENABLE_JUDGING, EVAL_WEBHOOK_SECRET | Default off. Use the separate test key only in the API for a judging release |
 | ENABLE_IDLE_WAKEUPS | True in Blueprint after 0012. Default false in local Compose |
-| ENABLE_RATE_LIMITS | False until a verified ingress chain distinguishes independent IPs and rejects spoofing. Current Caddy uses the socket peer only |
-| ENABLE_HANDOFF_CODE | API only. Default false. Enable for the synthetic demo after deploying the matching web client. Keep false on an isolated evaluator. |
+| ENABLE_RATE_LIMITS | Use the socket peer login limit on this synthetic service. Demo aliases use separate buckets. Support is limited by verified customer ID |
+| ENABLE_HANDOFF_CODE | API only. Default false. Enable for the synthetic demo after deploying the matching web client. Judging mode exempts only assigned evaluation riders. |
 | ENABLE_PICKUP_ETA | Worker only. Default false. Enables individual pickup estimates. Disable both traffic and pickup estimates to restore distance matching. |
 | ENABLE_FLEET_TRAFFIC | API and worker. Default false. Apply 0016 first. This includes pickup estimates. Run the traffic rehearsal before enabling. Disable and restart both processes to restore the previous policy. |
 | ENABLE_ROUTE_BATCHING, ENABLE_SURGE_WAKEUPS | Initially false. Test separately and together before enabling |
@@ -246,6 +247,18 @@ The evaluation endpoint can create actors without authentication.
 Keep real identities, paid model access and real transactions out.
 Keep all secrets out of the website. The launcher passes separate environment
 allowlists to each child. Processes share a container and are one trust domain.
+
+## Judging release
+
+Use only a dedicated test database on schema 0016. This release requires no new migration. Confirm **Backend** and **Release rehearsal** pass on the intended revision before promoting it.
+
+1. Keep the private JWT and ordinary webhook keys. Add the contest test value as `EVAL_WEBHOOK_SECRET` in the service environment. Do not put any key in the client or repository.
+2. Set `ENABLE_EVAL=true`, `ENABLE_JUDGING=true` and `ENABLE_DEMO_STORE=true`. The launcher passes the two policy flags to the API and worker. The worker never receives payment keys.
+3. Set `ENABLE_IDLE_WAKEUPS`, `ENABLE_ROUTE_BATCHING`, `ENABLE_SURGE_WAKEUPS` and `ENABLE_RATE_LIMITS` to true. Keep `ENABLE_HANDOFF_CODE`, `ENABLE_PICKUP_ETA` and `ENABLE_FLEET_TRAFFIC` on for the interactive demo. Login buckets can still be shared by people using the same demo alias behind a proxy.
+4. Deploy the merged revision with the environment changes together. Check `/`, `/health/ready`, `/docs` and the actor endpoint in `/openapi.json`. Caddy can wait up to 45 seconds for the API socket. A sleeping provider can take longer to start, before the container receives a request.
+5. Verify one synthetic order through signed payment, READY, offer, acceptance, pickup, tracking, both support questions and delivery. Check demo login separately. Use a unique location for this check to avoid existing synthetic riders. Keep bulk workloads on disposable databases.
+
+For rollback, turn off **both** judging and evaluation and remove the test key before rolling back the binary. Never run the previous release with the evaluator enabled alongside the demo. Keep the service available throughout judging. The free plan cannot guarantee continuous availability.
 
 ## Website contract
 

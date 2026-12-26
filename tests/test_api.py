@@ -38,6 +38,9 @@ async def test_live_when_database_is_down(
 
 @pytest.mark.anyio
 async def test_docs_and_metrics(client: AsyncClient) -> None:
+    index = await client.get("/")
+    assert index.status_code == 200
+    assert 'href="/docs"' in index.text and 'href="/health/ready"' in index.text
     assert (await client.get("/docs")).status_code == 200
     schema = (await client.get("/openapi.json")).json()
     assert schema["info"]["title"] == "Tomato Live"
@@ -59,3 +62,26 @@ async def test_docs_and_metrics(client: AsyncClient) -> None:
     )
     assert "/metrics" not in schema["paths"]
     assert "python_info" in (await client.get("/metrics")).text
+
+
+def test_judging_requires_opt_in_and_separate_keys(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("POSTGRES_PASSWORD", "unused")
+    monkeypatch.setenv("ENABLE_JUDGING", "true")
+    with pytest.raises(ValueError, match="ENABLE_EVAL"):
+        api.create_app()
+    monkeypatch.setenv("ENABLE_EVAL", "true")
+    settings = Settings()
+    assert settings.webhook_secret and settings.jwt_secret
+    for value in (
+        "",
+        " ",
+        settings.webhook_secret.get_secret_value(),
+        settings.jwt_secret.get_secret_value(),
+    ):
+        monkeypatch.setenv("EVAL_WEBHOOK_SECRET", value)
+        with pytest.raises(ValueError, match="EVAL_WEBHOOK_SECRET"):
+            api.create_app()
+    monkeypatch.setenv("ENABLE_DEMO_STORE", "true")
+    monkeypatch.setenv("ENABLE_JUDGING", "false")
+    with pytest.raises(ValueError, match="ENABLE_JUDGING"):
+        api.create_app()

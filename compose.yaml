@@ -47,6 +47,7 @@ services:
     environment:
       <<: *db
       ENABLE_EVAL: ${ENABLE_EVAL:-false}
+      ENABLE_JUDGING: ${ENABLE_JUDGING:-false}
       ENABLE_DEMO_STORE: ${ENABLE_DEMO_STORE:-false}
       ENABLE_RATE_LIMITS: ${ENABLE_RATE_LIMITS:-false}
       ENABLE_HANDOFF_CODE: ${ENABLE_HANDOFF_CODE:-false}
@@ -58,6 +59,7 @@ services:
       FORWARDED_ALLOW_IPS: ""
       JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET in .env}
       WEBHOOK_SECRET: ${WEBHOOK_SECRET:-}
+      EVAL_WEBHOOK_SECRET: ${EVAL_WEBHOOK_SECRET:-}
       WEBHOOK_TOLERANCE_SECONDS: ${WEBHOOK_TOLERANCE_SECONDS:-300}
       GEMINI_API_KEY: ${GEMINI_API_KEY:-}
       GEMINI_MODEL: ${GEMINI_MODEL:-gemini-3.1-flash-lite}
@@ -72,6 +74,7 @@ services:
     environment:
       <<: *db
       ENABLE_EVAL: ${ENABLE_EVAL:-false}
+      ENABLE_JUDGING: ${ENABLE_JUDGING:-false}
       ENABLE_IDLE_WAKEUPS: ${ENABLE_IDLE_WAKEUPS:-false}
       ENABLE_SURGE_WAKEUPS: ${ENABLE_SURGE_WAKEUPS:-false}
       ENABLE_PICKUP_ETA: ${ENABLE_PICKUP_ETA:-false}

@@ -55,6 +55,7 @@ async def match_once(
     engine: AsyncEngine,
     *,
     enable_eval: bool,
+    enable_judging: bool = False,
     enable_pickup_eta: bool = False,
     enable_fleet_traffic: bool = False,
 ) -> bool:
@@ -64,14 +65,20 @@ async def match_once(
         )
         result = await conn.execute(
             text("""
-                SELECT j.id, j.attempts, j.supply_waits
+                WITH claimed AS MATERIALIZED (
+                SELECT j.id, j.attempts, j.supply_waits, a.is_eval
                 FROM dispatch_jobs j JOIN orders o ON o.id=j.order_id
                 JOIN actors a ON a.id=o.restaurant_id
                 WHERE j.kind='match' AND j.failed_at IS NULL AND j.run_at<=statement_timestamp()
                     AND (NOT a.is_eval OR :enable_eval)
                 ORDER BY o.ready_at, j.run_at, j.id LIMIT 1 FOR UPDATE OF j SKIP LOCKED
+                )
+                SELECT claimed.*,
+                    CASE WHEN is_eval AND :judging
+                         THEN set_config('tomato.pickup_eta','off',true) END AS distance_only
+                FROM claimed
             """),
-            {"enable_eval": enable_eval},
+            {"enable_eval": enable_eval, "judging": enable_judging},
         )
         job = result.mappings().one_or_none()
         if job is None:

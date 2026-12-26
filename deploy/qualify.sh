@@ -18,6 +18,13 @@ case "${1:-smoke}" in
             bash deploy/rehearse.sh load
         done
         ;;
+    submission)
+        for count in 200 300; do
+            ENABLE_JUDGING=true ENABLE_DEMO_STORE=true ENABLE_RATE_LIMITS=true \
+                ENABLE_PICKUP_ETA=true ENABLE_HANDOFF_CODE=true ENABLE_FLEET_TRAFFIC=true \
+                bash deploy/rehearse.sh load --orders "$count" --mixed --support-burst --slow-fleet
+        done
+        ;;
     traffic)
         FINAL_LOAD_ALL=true ENABLE_RATE_LIMITS=true ENABLE_ROUTE_BATCHING=true \
             ENABLE_SURGE_WAKEUPS=true ENABLE_PICKUP_ETA=true ENABLE_HANDOFF_CODE=true \

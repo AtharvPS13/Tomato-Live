@@ -7,6 +7,7 @@ from contextlib import asynccontextmanager
 
 import psycopg
 from fastapi import FastAPI, HTTPException, Response
+from fastapi.responses import HTMLResponse
 from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 from sqlalchemy.exc import SQLAlchemyError
 from starlette.middleware.cors import CORSMiddleware
@@ -65,6 +66,21 @@ def create_app() -> FastAPI:
     secret = settings.jwt_secret
     if secret is None or len(secret.get_secret_value().strip().encode()) < 32:
         raise ValueError("Set JWT_SECRET to a random signing key of at least 32 bytes")
+    if settings.enable_eval and settings.enable_demo_store and not settings.enable_judging:
+        raise ValueError("A shared demo and evaluator require ENABLE_JUDGING")
+    if settings.enable_judging:
+        key = settings.eval_webhook_secret
+        if not settings.enable_eval:
+            raise ValueError("Judging requires ENABLE_EVAL on the API and worker")
+        if (
+            not key
+            or not key.get_secret_value().strip()
+            or not settings.webhook_secret
+            or not settings.webhook_secret.get_secret_value().strip()
+            or key in (settings.webhook_secret, secret)
+            or secret == settings.webhook_secret
+        ):
+            raise ValueError("Judging requires a separate EVAL_WEBHOOK_SECRET")
     # Keep the 10-session budget. Short, atomic statements need neither a
     # client-held transaction nor a wait behind multi-step order processing.
     engine = create_engine(settings, pool_size=4)
@@ -125,6 +141,10 @@ def create_app() -> FastAPI:
     app.state.tracking = TrackingHub(tracking_db, settings)
     app.state.jwt_secret = secret
     app.state.enable_eval = settings.enable_eval
+    app.state.enable_judging = settings.enable_judging
+    app.state.eval_webhook_secret = (
+        settings.eval_webhook_secret if settings.enable_judging else None
+    )
     app.state.enable_demo_store = settings.enable_demo_store
     app.state.enable_route_batching = settings.enable_route_batching
     app.state.enable_fleet_traffic = settings.enable_fleet_traffic
@@ -149,6 +169,25 @@ def create_app() -> FastAPI:
         app.include_router(routes.router, responses={422: {"model": ErrorResponse}})
     if settings.enable_eval:
         app.include_router(evaluation.router, responses={422: {"model": ErrorResponse}})
+
+    @app.get("/", include_in_schema=False, response_class=HTMLResponse)
+    async def index() -> str:
+        return """<!doctype html>
+<html lang="en"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tomato Live | Delivery API</title>
+<style>
+body{margin:10vh auto;padding:0 1.5rem;max-width:40rem;font:1.1rem/1.6 system-ui;color:#242324}
+h1{color:#b12216;line-height:1.1}a{color:#972315}li{margin:.5rem 0}
+</style>
+<main><h1>Tomato Live</h1>
+<p>Use this host for order dispatch, rider location updates and delivery tracking.</p>
+<ul><li><a href="/docs">Explore the API</a> or
+<a href="/openapi.json">get the OpenAPI schema</a></li>
+<li><a href="/health/ready">Check service readiness</a></li>
+<li><a href="https://tomato-live-web.fake34811289.workers.dev/">Try the interactive demo</a></li>
+<li><a href="https://github.com/AtharvPS13/Tomato-Live">Source and walkthrough</a></li>
+</ul></main></html>"""
 
     @app.get("/health/live", tags=["health"])
     async def live() -> dict[str, str]:

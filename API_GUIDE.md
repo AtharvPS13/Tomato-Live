@@ -42,7 +42,8 @@ done
 
 The first ten invalid logins return 401. The next returns 429 with
 `error.code=TOO_MANY_REQUESTS` and a positive `Retry-After` in whole seconds.
-Login allows ten requests per IP and support allows five per customer across
+Login allows ten requests per peer, with a separate bucket for each public demo alias.
+Support allows five per customer across
 orders and tokens. Each earns one request every six seconds. Restarting the
 single API process clears both budgets. Keep Caddy as the direct ingress.
 Other endpoints, including GPS, payments and evaluation, have no such limit.
@@ -62,7 +63,12 @@ Each group accepts 0 to 1,000 actors. All start at the supplied point. Each
 entry in `riders`, `restaurants` and `customers` has an `id` and a bearer `token`.
 Riders also have `capacity` (1 to 20). Admins are console-only.
 
-To disable evaluation, set `ENABLE_EVAL=false` in `.env` and run
+On a shared synthetic demo and judging service, also set `ENABLE_JUDGING=true`
+and provide a separate `EVAL_WEBHOOK_SECRET` on the API. The evaluator uses
+distance matching and can mark an assigned, picked-up order delivered without
+a demo handoff code. Set both flags on the worker as well.
+
+To disable evaluation, set `ENABLE_JUDGING=false` and `ENABLE_EVAL=false` in `.env` and run
 `docker compose up -d api worker` again. A plain `docker compose restart` keeps the old
 environment. With evaluation off (the default), the route returns 404, disappears
 from `/docs` and the API rejects evaluation tokens.
@@ -100,7 +106,9 @@ from the status API.
 
 Set `WEBHOOK_SECRET` in `.env` to a separate secret shared with the sender.
 Apply it with `docker compose up -d api`. Without that secret the endpoint
-returns 503. Keep any evaluator signing value on the isolated test deployment.
+returns 503. In judging mode sign evaluator requests with `EVAL_WEBHOOK_SECRET`.
+A valid signature for the wrong order scope returns 404. The evaluator has its
+own replay namespace. The API refuses missing or reused keys in judging mode.
 
 Send `POST /api/payments/webhook` with a JSON body like this one.
 
@@ -382,21 +390,23 @@ docker compose run --rm --no-deps -e ENABLE_EVAL -e WEBHOOK_SECRET checks \
 
 ## Dispatch load test
 
-In GitHub Actions, choose **Backend → Run workflow** to run both profiles
-on separate fresh runners. Pull requests and main pushes run the regular
-checks automatically. The load jobs run only on manual dispatch.
+Choose **Release rehearsal → submission** to exercise both workloads with the
+judging settings in GitHub Actions. The simulator accepts `--orders 200` for G2
+or `--orders 300` for the two-minute workload. The default is 300. Both use the
+same arrival rate. The saturation profile always needs 300 orders.
+**Backend → Run workflow** runs the original paced and saturation profiles.
 
 For local runs, use a fresh disposable Compose project with port 8080 free.
 The test simulates 100 moving riders and schedules 300 orders over two minutes.
 New orders use a separate client from payment, preparation and delivery. The test records the
 actual creation span, time to drain and p95 time from READY to first offer.
-The paced run fails if that p95 reaches two seconds. The saturation run
+The paced run fails if stored-offer or rider HTTP receipt p95 reaches two seconds. The saturation run
 reports the same metric separately because it deliberately holds all slots.
 The simulator reads pending rider IDs to decide who polls. All offer data
 and state changes go through the HTTP API. It checks the full reservation
 history for overlaps, duplicate assignments, invalid slots, late or unpaid
 accepts and unreleased capacity. Every tenth order has an SSE observer.
-All 30 must see sequential milestones and delivery without resets or
+All observers must see sequential milestones and delivery without resets or
 premature disconnects. Start with an empty actor table. The test leaves
 its data for inspection.
 

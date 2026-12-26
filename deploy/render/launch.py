@@ -56,7 +56,7 @@ def environment(directory: str) -> dict[str, dict[str, str]]:
         common
         | select(
             "POSTGRES_HOST POSTGRES_USER POSTGRES_PASSWORD POSTGRES_DB POSTGRES_PORT "
-            "PGSSLMODE PGSSLROOTCERT ENABLE_EVAL ENABLE_FLEET_TRAFFIC"
+            "PGSSLMODE PGSSLROOTCERT ENABLE_EVAL ENABLE_JUDGING ENABLE_FLEET_TRAFFIC"
         )
         | {"WORKER_HEARTBEAT": f"{directory}/progress"}
     )
@@ -65,7 +65,7 @@ def environment(directory: str) -> dict[str, dict[str, str]]:
         | select(
             "JWT_SECRET WEBHOOK_SECRET WEBHOOK_TOLERANCE_SECONDS GEMINI_API_KEY GEMINI_MODEL "
             "ENABLE_ROUTE_BATCHING ENABLE_RATE_LIMITS ENABLE_DEMO_STORE WEB_ORIGINS "
-            "ENABLE_HANDOFF_CODE"
+            "ENABLE_HANDOFF_CODE EVAL_WEBHOOK_SECRET"
         )
         | {"LOGIN_PROXY": "127.0.0.1", "WEB_CONCURRENCY": "1"},
         "worker": backend | select("ENABLE_SURGE_WAKEUPS ENABLE_IDLE_WAKEUPS ENABLE_PICKUP_ETA"),

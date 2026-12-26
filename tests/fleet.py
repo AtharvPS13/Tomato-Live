@@ -21,6 +21,7 @@ class Fleet:
     restaurant: UUID
     riders: list[UUID]
     tokens: dict[UUID, str]
+    signing_env: str = "WEBHOOK_SECRET"
 
     def auth(self, actor: UUID) -> dict[str, str]:
         return {"Authorization": "Bearer " + self.tokens[actor]}
@@ -62,7 +63,7 @@ class Fleet:
         ).encode()
         ts = str(int(time.time()))
         mac = hmac.new(
-            os.environ["WEBHOOK_SECRET"].encode(), ts.encode() + b"." + raw, hashlib.sha256
+            os.environ[self.signing_env].encode(), ts.encode() + b"." + raw, hashlib.sha256
         )
         paid = await self.client.post(
             "/api/payments/webhook",

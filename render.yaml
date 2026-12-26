@@ -25,6 +25,9 @@ services:
       - {key: WEBHOOK_TOLERANCE_SECONDS, value: "300"}
       - {key: WEB_ORIGINS, sync: false}
       - {key: ENABLE_EVAL, value: "false"}
+      - {key: ENABLE_JUDGING, value: "false"}
+      - {key: ENABLE_DEMO_STORE, value: "false"}
+      # Add EVAL_WEBHOOK_SECRET in the service environment before enabling judging.
       - {key: ENABLE_RATE_LIMITS, value: "false"}
       - {key: ENABLE_HANDOFF_CODE, value: "false"}
       - {key: ENABLE_ROUTE_BATCHING, value: "false"}

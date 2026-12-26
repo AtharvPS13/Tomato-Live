@@ -95,18 +95,18 @@ async def retry_aborted[T](operation: Callable[[], Awaitable[T]]) -> T:
 # use the stored response even if the restaurant is no longer available.
 PLACE: Final = """
     WITH account AS (
-        SELECT id, role, is_demo FROM actors
+        SELECT id, role, is_demo, is_eval FROM actors
         WHERE id=%(customer)s AND role=%(role)s AND enabled
             AND (NOT is_eval OR %(enable_eval)s)
     ), shop AS (
-        SELECT id, origin, is_demo FROM actors
+        SELECT id, origin, is_demo, is_eval FROM actors
         WHERE id=%(restaurant)s AND role='restaurant' AND enabled
             AND origin IS NOT NULL AND (NOT is_eval OR %(enable_eval)s)
             AND menu_key IS NOT DISTINCT FROM CAST(%(menu)s AS text)
     ), claimed AS (
         INSERT INTO order_requests (customer_id, request_key, digest, order_id, response)
         SELECT account.id, %(key)s, %(digest)s, %(id)s, CAST(%(response)s AS jsonb)
-        FROM account JOIN shop USING (is_demo) WHERE account.role='customer'
+        FROM account JOIN shop USING (is_demo, is_eval) WHERE account.role='customer'
         ON CONFLICT (customer_id, request_key) DO NOTHING RETURNING order_id, customer_id
     ), placed AS (
         INSERT INTO orders (id, customer_id, restaurant_id, pickup, dropoff, total, basket)
@@ -299,7 +299,7 @@ async def handoff(
     actor.require_role(Role.CUSTOMER)
     rows = await db.query(
         """
-        SELECT EXISTS (
+        SELECT a.is_eval, EXISTS (
             SELECT FROM orders WHERE id=%(id)s AND customer_id=a.id
                 AND status='PICKED_UP' AND payment_status='PAID'
         ) AS available
@@ -310,6 +310,8 @@ async def handoff(
     )
     if not rows:
         raise unauthorized()
+    if request.app.state.enable_judging and rows[0]["is_eval"]:
+        raise HTTPException(404, "Delivery confirmation is disabled")
     if not rows[0]["available"]:
         raise HTTPException(403, "Access denied")
     response.headers["Cache-Control"] = "private, no-store"
@@ -357,7 +359,7 @@ async def change_status(
             # the ordinary atomic transition, which rechecks ownership and stage.
             rows = await db.query(
                 """
-                SELECT EXISTS(
+                SELECT a.is_eval, EXISTS(
                     SELECT FROM offers f JOIN orders o ON o.id=f.order_id
                     WHERE f.order_id=%(id)s AND f.rider_id=a.id
                         AND f.state='ASSIGNED' AND o.status='PICKED_UP'
@@ -371,7 +373,14 @@ async def change_status(
                 raise unauthorized()
             if not rows[0]["assigned"]:
                 raise HTTPException(403, "Access denied")
-            raise HTTPException(422, "Delivery confirmation code is required or invalid")
+            # A standard evaluator delivery carries no code. Scope comes from
+            # the assigned rider's account, never a field in the request.
+            if not (
+                request.app.state.enable_judging
+                and rows[0]["is_eval"]
+                and data.handoff_code is None
+            ):
+                raise HTTPException(422, "Delivery confirmation code is required or invalid")
 
     async def advance() -> Order:
         # One PostgreSQL transaction. No lock survives the client round trip.

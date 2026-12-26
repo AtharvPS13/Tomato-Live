@@ -19,8 +19,8 @@ from tomato.config import Settings
 from tomato.db import create_engine
 
 
-async def audit(fleet: Fleet, *, burst: bool) -> None:
-    await audit_reservations(fleet, completed=300)
+async def audit(fleet: Fleet, *, burst: bool, orders: int) -> None:
+    await audit_reservations(fleet, completed=orders)
     async with fleet.db.connect() as conn:
         stats = (
             await conn.execute(
@@ -43,7 +43,7 @@ async def audit(fleet: Fleet, *, burst: bool) -> None:
                 {"customer": fleet.customer},
             )
         ).one()
-        assert stats.delivered == 300
+        assert stats.delivered == orders
         print(f"Creation span {stats.creation_span:.2f}s, all READY in {stats.ready_span:.2f}s")
         print(
             f"Delivered {stats.delivered}, p95 READY to first offer {stats.p95_seconds:.3f}s, "
@@ -62,6 +62,7 @@ async def simulate(
     slow_fleet: bool,
     handoff: bool,
     admin_headers: dict[str, str] | None,
+    count: int,
 ) -> None:
     check_routes = (
         mixed
@@ -349,7 +350,7 @@ async def simulate(
         delivered.add(order)
 
     async def deliveries() -> None:
-        while len(delivered) < 300:
+        while len(delivered) < count:
             # Use the database as a read-only wakeup for the simulator. Offer contents
             # and all mutations must still go through the authenticated HTTP endpoints.
             async with fleet.db.connect() as conn:
@@ -365,7 +366,7 @@ async def simulate(
             await asyncio.gather(*(poll(rider) for rider in notified))
             batch = list(accepted.keys() - delivered)
             if burst and len(delivered) == 0:
-                if len(ready) < 300 or len(accepted) < 200:
+                if len(ready) < count or len(accepted) < 200:
                     await asyncio.sleep(0.5)
                     continue
                 assert len(accepted) == 200
@@ -386,7 +387,7 @@ async def simulate(
                 await asyncio.sleep(0.5)
                 continue
             await asyncio.gather(*(finish(order) for order in batch))
-            if len(delivered) < 300:
+            if len(delivered) < count:
                 await asyncio.sleep(0.5)
         stop.set()
 
@@ -406,7 +407,7 @@ async def simulate(
         group.create_task(deliveries())
         if admin_headers is not None:
             group.create_task(admin_health())
-        for i in range(300):
+        for i in range(count):
             group.create_task(orders(i))
     assert submitted == ready == delivered == accepted.keys()
     print(f"Drained in {time.monotonic() - started:.1f}s", flush=True)
@@ -465,18 +466,24 @@ async def simulate(
         print(f"Private pin reads after pickup={len(delivered)}")
     if admin_headers is not None:
         print(f"Admin snapshots successful={admin_samples}, HTTP failures={admin_failures}")
-    await audit(fleet, burst=burst)
+    await audit(fleet, burst=burst, orders=count)
     if admin_headers is not None:
         assert admin_samples > 0 and not admin_failures, "Admin snapshot errors under load"
-    assert len(terminals) == 30 and resets == early_closes == 0
+    assert len(terminals) == count // 10 and resets == early_closes == 0
     if not burst:
+        assert observed.rider < 2, "Rider HTTP receipt p95 reached the 2 second limit"
         assert missed_batches == 0, "GPS writes did not keep up with the five-second cadence"
 
 
-async def main(url: str, burst: bool, support_burst: bool, mixed: bool, slow_fleet: bool) -> None:
+async def main(
+    url: str, burst: bool, support_burst: bool, mixed: bool, slow_fleet: bool, count: int
+) -> None:
     settings = Settings()
     if not settings.enable_eval or not settings.webhook_secret:
         raise RuntimeError("Set ENABLE_EVAL=true and WEBHOOK_SECRET on the disposable stack")
+    if settings.enable_judging and not settings.eval_webhook_secret:
+        raise RuntimeError("Set a disposable EVAL_WEBHOOK_SECRET for judging")
+    print(f"Orders={count}, riders=100, judging={settings.enable_judging}", flush=True)
     admin_id = os.environ.get("LOAD_TEST_ADMIN_ID")
     admin_headers: dict[str, str] | None = None
     if admin_id is not None:
@@ -487,7 +494,15 @@ async def main(url: str, burst: bool, support_burst: bool, mixed: bool, slow_fle
     try:
         async with db.connect() as conn:
             if admin_id is None:
-                dirty = await conn.scalar(text("SELECT EXISTS(SELECT 1 FROM actors)"))
+                if settings.enable_judging and settings.enable_demo_store:
+                    dirty = await conn.scalar(
+                        text(
+                            "SELECT EXISTS(SELECT 1 FROM actors WHERE NOT is_demo) "
+                            "OR EXISTS(SELECT 1 FROM orders)"
+                        )
+                    )
+                else:
+                    dirty = await conn.scalar(text("SELECT EXISTS(SELECT 1 FROM actors)"))
             else:
                 dirty = await conn.scalar(
                     text("SELECT EXISTS(SELECT 1 FROM actors WHERE id<>:admin)"),
@@ -521,6 +536,7 @@ async def main(url: str, burst: bool, support_burst: bool, mixed: bool, slow_fle
                 UUID(data["restaurants"][0]["id"]),
                 [UUID(r["id"]) for r in data["riders"]],
                 tokens,
+                signing_env="EVAL_WEBHOOK_SECRET" if settings.enable_judging else "WEBHOOK_SECRET",
             )
             assert len(fleet.riders) == 100
             await simulate(
@@ -529,8 +545,9 @@ async def main(url: str, burst: bool, support_burst: bool, mixed: bool, slow_fle
                 support_burst,
                 mixed,
                 slow_fleet,
-                settings.enable_handoff_code,
+                settings.enable_handoff_code and not settings.enable_judging,
                 admin_headers,
+                count,
             )
     finally:
         await db.dispose()
@@ -552,5 +569,10 @@ if __name__ == "__main__":
         help="Ask 20 questions every 20 seconds during paced delivery",
     )
     profile.add_argument("--burst", action="store_true", help="Hold 200 slots and queue 100 orders")
+    parser.add_argument("--orders", type=int, choices=(200, 300), default=300)
     args = parser.parse_args()
-    asyncio.run(main(args.url, args.burst, args.support_burst, args.mixed, args.slow_fleet))
+    if args.burst and args.orders != 300:
+        parser.error("--burst requires 300 orders to saturate 200 slots and queue 100 orders")
+    asyncio.run(
+        main(args.url, args.burst, args.support_burst, args.mixed, args.slow_fleet, args.orders)
+    )

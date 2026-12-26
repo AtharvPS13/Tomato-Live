@@ -5,6 +5,8 @@ on:
     paths:
       - 'migrations/versions/0016_fleet_traffic.py'
       - 'tests/test_fleet_traffic.py'
+      - 'tests/test_judging.py'
+      - 'tests/dispatch_load.py'
   workflow_dispatch:
     inputs:
       profile:
@@ -12,7 +14,7 @@ on:
         type: choice
         required: true
         default: smoke
-        options: [smoke, paced, mixed, traffic, saturation, quiet-idle, quiet-polling]
+        options: [smoke, paced, mixed, traffic, submission, saturation, quiet-idle, quiet-polling]
 
 permissions:
   contents: read
@@ -24,7 +26,7 @@ concurrency:
 jobs:
   rehearsal:
     runs-on: ubuntu-24.04
-    timeout-minutes: ${{ github.event_name == 'pull_request' && 20 || inputs.profile == 'traffic' && 20 || inputs.profile == 'smoke' && 15 || inputs.profile == 'paced' && 45 || inputs.profile == 'saturation' && 30 || inputs.profile == 'mixed' && 105 || 80 }}
+    timeout-minutes: ${{ github.event_name == 'pull_request' && 20 || (inputs.profile == 'traffic' || inputs.profile == 'submission') && 20 || inputs.profile == 'smoke' && 15 || inputs.profile == 'paced' && 45 || inputs.profile == 'saturation' && 30 || inputs.profile == 'mixed' && 105 || 80 }}
     defaults:
       run:
         shell: bash
@@ -69,5 +71,8 @@ jobs:
           echo "$RUNNER_TEMP/tools" >> "$GITHUB_PATH"
           pg_dump --version | grep 'PostgreSQL) 17\.'
           uv sync --locked --group load --python 3.12
+      - name: Exercise the evaluator with 200 and 300 orders
+        if: github.event_name == 'pull_request'
+        run: bash deploy/qualify.sh submission
       - name: Run selected profile on fresh fixtures
         run: bash deploy/qualify.sh "$PROFILE"

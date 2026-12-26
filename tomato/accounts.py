@@ -95,7 +95,12 @@ async def login(
 ) -> AccessToken:
     """Exchange credentials from a console-provisioned account for a one-hour token."""
     if limits := request.app.state.login_limits:
-        limits.charge(await login_ip(request))
+        peer = await login_ip(request)
+        # A shared ingress must not let one public demo role exhaust all others.
+        # Keep unknown usernames in a single bucket so rotating names cannot evade it.
+        if request.app.state.enable_demo_store and data.username in DEMO_PROFILES:
+            peer += "/" + data.username
+        limits.charge(peer)
     async with db.connect() as conn:
         row = (
             await conn.execute(
