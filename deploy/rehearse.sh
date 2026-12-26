@@ -255,6 +255,20 @@ SQL
     *) echo "Unknown profile" >&2; exit 1 ;;
 esac
 resources after
+if [[ "${ENABLE_JUDGING:-false}" == true ]]; then
+    # Run the hosted verification client against this disposable instance too.
+    python - <<'PYCODE'
+import asyncio
+import os
+from httpx import AsyncClient
+from tests.hosted import verify
+
+async def check():
+    async with AsyncClient(base_url=os.environ["API_BASE"],timeout=25,trust_env=False) as client:
+        await verify(client)
+asyncio.run(check())
+PYCODE
+fi
 if [[ "${FINAL_LOAD_ALL:-false}" == true ]]; then
     slow=$(docker compose exec -T db psql -XAtq -v ON_ERROR_STOP=1 -U postgres -d tomato \
         -c 'SELECT count(*) FROM rider_locations WHERE pickup_kmh IS NOT NULL')

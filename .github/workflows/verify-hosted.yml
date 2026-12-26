@@ -1,0 +1,29 @@
+name: Verify hosted delivery
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tomato-hosted-delivery
+  cancel-in-progress: false
+
+jobs:
+  delivery:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Build the locked HTTP client
+        run: docker build --target checks -t tomato-hosted-check .
+      - name: Verify one synthetic delivery on the public API
+        env:
+          EVAL_WEBHOOK_SECRET: ${{ secrets.TOMATO_EVAL_WEBHOOK_SECRET }}
+        run: |
+          test -n "$EVAL_WEBHOOK_SECRET" || { echo "::error::Missing evaluator test key"; exit 1; }
+          docker run --rm --read-only -e EVAL_WEBHOOK_SECRET tomato-hosted-check python -m tests.hosted
