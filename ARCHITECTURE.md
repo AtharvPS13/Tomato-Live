@@ -312,7 +312,7 @@ At the stated workload, mean order arrival during the paced run is 2.5 orders pe
 
 - [Dispatch races](tests/test_dispatch.py) test simultaneous acceptance, expired offers, lock waits, rechecking a changed rider and recovery after worker failure.
 - [Reservation audit](tests/reservations.py) checks capacity and historical overlap independently of the final order count.
-- [Load driver](tests/dispatch_load.py) exercises 300 orders, 100 moving riders and 30 SSE observers. Paced and saturation results are separated.
+- [Load driver](tests/dispatch_load.py) exercises 200 or 300 orders with 100 moving riders and one SSE observer per ten orders. Paced and saturation results are separated.
 - [Backend CI](https://github.com/AtharvPS13/Tomato-Live/actions/workflows/ci.yml) and [release rehearsal](.github/workflows/rehearsal.yml) provide repeatable evidence.
 
 ### Judging on a shared synthetic host
@@ -329,6 +329,27 @@ The [submission rehearsal](deploy/qualify.sh) runs the 200-order and 300-order p
 
 ### Final load test
 
+[GitHub Actions](https://github.com/AtharvPS13/Tomato-Live/actions/runs/51913109956) used separate disposable PostGIS databases for each run. The release container shared 0.1 vCPU and 512 MiB across Caddy, the API and the worker. View the [job log](https://github.com/AtharvPS13/Tomato-Live/actions/runs/51913109956/job/160503249614) for individual reservation audits.
+
+| Profile | Time from READY to | p95 | p99 | Max | ≥ 2 s |
+| --- | --- | ---: | ---: | ---: | ---: |
+| G2 (200) | Stored offer | 0.101 s | 0.105 s | 0.207 s | 0 |
+| G2 (200) | Rider receipt | 1.007 s | 1.887 s | 2.211 s | 2 |
+| Judging (300) | Stored offer | 0.101 s | 0.200 s | 0.306 s | 0 |
+| Judging (300) | Rider receipt | 0.887 s | 1.513 s | 1.783 s | 0 |
+| Traffic and handoff (300) | Stored offer | 0.106 s | 0.130 s | 0.316 s | 0 |
+| Traffic and handoff (300) | Rider receipt | 1.110 s | 1.883 s | 2.083 s | 2 |
+
+All 800 paid orders completed. The audit found no overlapping reservations, double assignments, invalid slots, unpaid offers, late accepts or live slots left after the runs. All 80 streams reached delivery with zero resets or premature closes. GPS writes met every five-second batch deadline.
+
+The judging benchmark created 300 orders over 119.54 seconds. All were ready by 119.55 seconds, and the last delivery completed by 120.8 seconds. The simulator observed 56 compatible two-order routes in this run. The traffic and handoff profile separately exercised 300 private pin reads, 300 customer codes and 12 successful admin snapshots.
+
+**How to read the timings** · The database measures the first stored offer from the committed READY timestamp. Rider receipt also includes polling and HTTP time. Both p95 values must remain below two seconds. The maximum column includes outliers.
+
+**Deployed verification** · The [hosted check](https://github.com/AtharvPS13/Tomato-Live/actions/runs/51914701934) on [9db208b](https://github.com/AtharvPS13/Tomato-Live/commit/9db208b5092ee2685483a611c282adcd60f6da6b) measured 0.515 seconds from starting a READY request to receiving the corresponding rider offer. It used the public Render API and no database credentials. This single sample includes network transit and cannot establish a hosted p95.
+
+### Earlier traffic benchmark
+
 The [traffic rehearsal](https://github.com/AtharvPS13/Tomato-Live/actions/runs/51829970553) passed on the [tested commit](https://github.com/AtharvPS13/Tomato-Live/commit/79120857f81801aa6d380cc72deeb768e81d9f8d) before PR #42 merged. The [job log](https://github.com/AtharvPS13/Tomato-Live/actions/runs/51829970553/job/160236536037) records resource limits, enabled flags and reservation audits. A fresh database used schema 0016.
 
 The simulator scheduled an order every 400 ms for 120 seconds, with 100 riders, two slots each and GPS updates every five seconds. Half followed slower trajectories. All 300 paid orders completed in 119.9 seconds, including private pin reads and delivery confirmation after pickup.
@@ -341,7 +362,7 @@ The simulator scheduled an order every 400 ms for 120 seconds, with 100 riders, 
 | First offer to poll start | 902 ms | Unrecorded | Unrecorded | Unrecorded |
 | Inbox HTTP request | 202 ms | Unrecorded | Unrecorded | Unrecorded |
 
-Dispatch uses the first row for the two-second gate. The audit subtracts `orders.ready_at` from the earliest `offers.offered_at` using the database clock. Rider receipt includes the simulator's polling wait and authenticated HTTP read. A read-only database query identifies riders to poll. Percentiles of distinct intervals cannot be added.
+The earlier benchmark used the first row for the two-second gate. The audit subtracts `orders.ready_at` from the earliest `offers.offered_at` using the database clock. Rider receipt includes the simulator's polling wait and authenticated HTTP read. A read-only database query identifies riders to poll. Percentiles of distinct intervals cannot be added.
 
 | Check | Observed result |
 | --- | --- |

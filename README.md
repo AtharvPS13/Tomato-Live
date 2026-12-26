@@ -21,11 +21,14 @@ When food is ready, Tomato Live finds an available rider nearby, reserves a deli
 - [Run locally](#run-locally)
 - [API and evaluator setup](#api-and-evaluator-setup)
 - [Testing and performance](#testing-and-performance)
-  - [Final load test](#final-load-test)
+  - [Submission rehearsal](#submission-rehearsal)
+  - [Earlier traffic benchmark](#earlier-traffic-benchmark)
 - [Deployment](#deployment)
 - [Project layout and documentation](#project-layout-and-documentation)
 
 ## Walkthrough
+
+**API for judging** · [https://tomato-live-api-stul.onrender.com](https://tomato-live-api-stul.onrender.com/) · [API contract](API_GUIDE.md) · [Verified live delivery](https://github.com/AtharvPS13/Tomato-Live/actions/runs/51914701934) · [Load results](#submission-rehearsal)
 
 **1. Explore the sample.** Open the [live demo](https://tomato-live-web.fake34811289.workers.dev/). Select **Play** to follow an order from placement to delivery. Select **Show signal loss** to see the stale-location treatment and **Restore signal** to recover.
 
@@ -205,7 +208,7 @@ Operators can inspect current supply, slot usage and queue pressure through the 
 Run the backend checks on a clean disposable Compose stack with evaluation disabled. Keep the regular worker active; individual race tests start their own isolated evaluation workers.
 
 ```bash
-export ENABLE_EVAL=false GEMINI_API_KEY=''
+export ENABLE_EVAL=false ENABLE_JUDGING=false GEMINI_API_KEY=''
 docker compose up -d --build --wait
 docker compose --profile test build checks
 docker compose run --rm --no-deps checks sh -ec '
@@ -218,7 +221,7 @@ docker compose run --rm --no-deps checks sh -ec '
 
 | Scenario | Acceptance criteria |
 | --- | --- |
-| Paced dispatch | 300 orders in 120 seconds, 100 riders, five-second GPS cadence, p95 READY to first offer below 2 seconds |
+| Paced dispatch | 100 riders, 300 orders scheduled over 120 seconds, five-second GPS cadence, stored offer and HTTP receipt p95 below 2 seconds |
 | Saturation | 200 occupied slots, 100 waiting orders, then release capacity and drain |
 | Integrity | Zero overlapping live offers, double assignments, excess capacity, late/unpaid accepts |
 | Tracking | 30 monitored deliveries, committed milestones and no unexpected stream resets |
@@ -227,14 +230,23 @@ docker compose run --rm --no-deps checks sh -ec '
 
 Choose **Release rehearsal → submission** in [GitHub Actions](https://github.com/AtharvPS13/Tomato-Live/actions/workflows/rehearsal.yml). Each run starts a fresh database with both actor creation and the demo store enabled. The two paced workloads use 100 moving riders, five-second GPS batches, a signed payment per order and one tracking stream per ten orders. Both p95 thresholds must stay below two seconds. The audit checks all reservation intervals and verifies that every order completed.
 
-| Profile | Orders | Scheduled window | SSE observers |
-| --- | ---: | ---: | ---: |
-| G2 | 200 | 80 s | 20 |
-| Load benchmark | 300 | 120 s | 30 |
+The [release rehearsal](https://github.com/AtharvPS13/Tomato-Live/actions/runs/51913109956) ran the evaluator alongside the demo and repeated the benchmark with traffic ranking and handoff enabled. [Job log](https://github.com/AtharvPS13/Tomato-Live/actions/runs/51913109956/job/160503249614)
 
-### Final load test
+| Profile | Delivered | Stored offer p95 | Rider receipt p95 | Rider receipts ≥ 2 s | GPS writes | SSE streams |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| G2 | 200 / 200 | 101 ms | 1.007 s | 2 | 1,600 | 20 |
+| Judging | 300 / 300 | 101 ms | 0.887 s | 0 | 2,500 | 30 |
+| Traffic and handoff | 300 / 300 | 106 ms | 1.110 s | 2 | 2,500 | 30 |
 
-[GitHub Actions: traffic rehearsal](https://github.com/AtharvPS13/Tomato-Live/actions/runs/51829970553) · [Job log](https://github.com/AtharvPS13/Tomato-Live/actions/runs/51829970553/job/160236536037) · [Tested commit](https://github.com/AtharvPS13/Tomato-Live/commit/79120857f81801aa6d380cc72deeb768e81d9f8d) · [Measurement details](ARCHITECTURE.md#final-load-test)
+All three runs finished with zero double assignments, overlapping reservations, late accepts, missed GPS deadlines or tracking resets. The 300-order judging run created orders over 119.54 seconds and drained in 120.8 seconds. The slowest rider receipt was **1.783 s** in that run. [Full latency distributions](ARCHITECTURE.md#final-load-test)
+
+**Live verification** · [Render delivery check](https://github.com/AtharvPS13/Tomato-Live/actions/runs/51914701934) · [Backend checks](https://github.com/AtharvPS13/Tomato-Live/actions/runs/51913110024)
+
+On 26 December 2026, one synthetic order on [the deployed release](https://github.com/AtharvPS13/Tomato-Live/commit/9db208b5092ee2685483a611c282adcd60f6da6b) took **0.515 s** from the start of the READY request to the rider's HTTP response. The check covered the public API, demo login, actor creation, GPS, idempotency, signed payment and replay rejection, acceptance, live SSE movement, ETA, both support questions and delivery. This is one hosted observation. The table above uses isolated runners.
+
+### Earlier traffic benchmark
+
+[GitHub Actions: traffic rehearsal](https://github.com/AtharvPS13/Tomato-Live/actions/runs/51829970553) · [Job log](https://github.com/AtharvPS13/Tomato-Live/actions/runs/51829970553/job/160236536037) · [Tested commit](https://github.com/AtharvPS13/Tomato-Live/commit/79120857f81801aa6d380cc72deeb768e81d9f8d) · [Measurement details](ARCHITECTURE.md#earlier-traffic-benchmark)
 
 **All 300 orders received their first stored offer within 414 ms**, with fleet traffic and private parcel handoff enabled. The simulator scheduled 300 orders over 120 seconds with 100 moving riders.
 

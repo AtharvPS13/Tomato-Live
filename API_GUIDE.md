@@ -349,7 +349,7 @@ evaluation-off mode. The checks container enables integration testing and
 the race tests start their own evaluation workers.
 
 ```bash
-export ENABLE_EVAL=false GEMINI_API_KEY=''
+export ENABLE_EVAL=false ENABLE_JUDGING=false GEMINI_API_KEY=''
 docker compose up -d --build --wait
 docker compose --profile test build checks
 docker compose run --rm --no-deps checks sh -ec '
