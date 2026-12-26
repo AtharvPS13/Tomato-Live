@@ -71,6 +71,7 @@ async def run(
     engine: AsyncEngine,
     *,
     enable_eval: bool = False,
+    enable_judging: bool = False,
     enable_surge_wakeups: bool = False,
     enable_pickup_eta: bool = False,
     enable_fleet_traffic: bool = False,
@@ -85,6 +86,7 @@ async def run(
         claimed = await dispatch.match_once(
             engine,
             enable_eval=enable_eval,
+            enable_judging=enable_judging,
             enable_pickup_eta=enable_pickup_eta,
             enable_fleet_traffic=enable_fleet_traffic,
         )
@@ -155,6 +157,7 @@ async def main(check: bool) -> None:
                 run(
                     engine,
                     enable_eval=settings.enable_eval,
+                    enable_judging=settings.enable_judging,
                     enable_surge_wakeups=settings.enable_surge_wakeups,
                     enable_pickup_eta=settings.enable_pickup_eta,
                     enable_fleet_traffic=settings.enable_fleet_traffic,

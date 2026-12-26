@@ -35,6 +35,13 @@
 	}
 
 	reverse_proxy 127.0.0.1:8000 {
+		# Wait for the API socket while the container starts. Limit retries
+		# after an upstream connection has been established to safe reads.
+		lb_try_duration 45s
+		lb_try_interval 250ms
+		lb_retry_match {
+			method GET HEAD
+		}
 		# No forwarding chain is trusted. Only the direct peer is known.
 		header_up X-Tomato-Client-IP {remote_host}
 		# Caddy flushes text/event-stream immediately and propagates disconnects.

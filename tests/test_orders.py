@@ -189,9 +189,18 @@ async def test_pickup_pin_is_snapshotted(shop: Shop) -> None:
         Credentials(username=uuid4().hex, password=SecretStr(secrets.token_hex(16))),
         pickup=Point(lat=18.6, lng=73.9),
     )
+    customer = provision(
+        shop.db,
+        Role.CUSTOMER,
+        Credentials(username=uuid4().hex, password=SecretStr(secrets.token_hex(16))),
+    )
     shop.ids["console"] = restaurant.id
+    shop.ids["buyer"] = customer.id
+    shop.tokens["buyer"] = issue_token(customer, SecretStr(os.environ["JWT_SECRET"]))
     shop.db.commit()
-    order = (await shop.create(restaurant_id=str(restaurant.id))).json()["id"]
+    response = await shop.create(who="buyer", restaurant_id=str(restaurant.id))
+    assert response.status_code == 201
+    order = response.json()["id"]
     shop.db.execute(text("UPDATE actors SET origin=NULL WHERE id=:id"), {"id": restaurant.id})
     shop.db.commit()
     points = shop.db.execute(

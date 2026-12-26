@@ -15,6 +15,10 @@ POSTGRES_PASSWORD=$(openssl rand -hex 24)
 APP_PASSWORD=$(openssl rand -hex 24)
 JWT_SECRET=$(openssl rand -hex 32)
 WEBHOOK_SECRET=$(openssl rand -hex 32)
+export EVAL_WEBHOOK_SECRET=""
+if [[ "${ENABLE_JUDGING:-false}" == true ]]; then
+    EVAL_WEBHOOK_SECRET=$(openssl rand -hex 32)
+fi
 scratch=$(mktemp -d)
 GNUPGHOME="$scratch/keys"
 PGSSLROOTCERT="$scratch/db.crt"
@@ -131,6 +135,14 @@ start=$SECONDS
 timeout 90s curl --noproxy '*' -fsS --max-time 7 --retry 89 --retry-delay 1 \
     --retry-all-errors "$API_BASE/health/ready" | grep -Fx '{"status":"ready"}'
 echo "Release ready in $((SECONDS-start))s"
+curl --noproxy '*' -fsS --max-time 10 "$API_BASE/" | grep -q 'href="/docs"'
+if [[ "${ENABLE_JUDGING:-false}" == true ]]; then
+    curl --noproxy '*' -fsS --max-time 30 "$API_BASE/openapi.json" |
+        python -c 'import json,sys; assert "/api/eval/actors" in json.load(sys.stdin)["paths"]'
+    curl --noproxy '*' -fsS --max-time 10 "$API_BASE/api/auth/demo" |
+        python -c 'import json,sys; assert "customer" in json.load(sys.stdin)'
+    echo "PASS judging API and demo store on one host"
+fi
 docker compose exec -T release sh -ec '
     test "$(id -u)" = 10001
     test ! -e /app/.env && test ! -e /app/tests && test ! -e /app/.git
@@ -169,7 +181,7 @@ docker compose exec -T -e AUDIT_PASSWORD db psql -X -v ON_ERROR_STOP=1 -U postgr
 CREATE ROLE audit_test LOGIN PASSWORD :'pwd';
 GRANT USAGE ON SCHEMA public TO audit_test;
 GRANT SELECT ON offers, orders, order_events, dispatch_jobs TO audit_test;
-GRANT SELECT(id, rider_capacity) ON actors TO audit_test;
+GRANT SELECT(id, rider_capacity, is_demo) ON actors TO audit_test;
 ALTER ROLE audit_test SET default_transaction_read_only=on;
 SQL
 owner_password=$POSTGRES_PASSWORD
@@ -243,6 +255,20 @@ SQL
     *) echo "Unknown profile" >&2; exit 1 ;;
 esac
 resources after
+if [[ "${ENABLE_JUDGING:-false}" == true ]]; then
+    # Run the hosted verification client against this disposable instance too.
+    python - <<'PYCODE'
+import asyncio
+import os
+from httpx import AsyncClient
+from tests.hosted import verify
+
+async def check():
+    async with AsyncClient(base_url=os.environ["API_BASE"],timeout=25,trust_env=False) as client:
+        await verify(client)
+asyncio.run(check())
+PYCODE
+fi
 if [[ "${FINAL_LOAD_ALL:-false}" == true ]]; then
     slow=$(docker compose exec -T db psql -XAtq -v ON_ERROR_STOP=1 -U postgres -d tomato \
         -c 'SELECT count(*) FROM rider_locations WHERE pickup_kmh IS NOT NULL')
